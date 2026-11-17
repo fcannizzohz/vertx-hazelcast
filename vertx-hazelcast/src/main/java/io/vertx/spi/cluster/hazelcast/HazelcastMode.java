@@ -14,6 +14,9 @@ import java.util.List;
 /** Mode-specific Hazelcast lifecycle and Vert.x node discovery. */
 public interface HazelcastMode {
 
+  /** Validate configuration before allocating cluster resources. */
+  default void validateConfiguration() { }
+
   HazelcastInstance start(HazelcastClusterManager manager);
 
   String nodeId();

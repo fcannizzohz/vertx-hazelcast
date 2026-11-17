@@ -11,6 +11,8 @@ package io.vertx.spi.cluster.hazelcast;
 import com.hazelcast.client.HazelcastClient;
 import com.hazelcast.client.config.ClientConfig;
 import com.hazelcast.core.HazelcastInstance;
+import com.hazelcast.config.MapConfig;
+import com.hazelcast.config.MultiMapConfig;
 
 import java.util.List;
 import java.util.Objects;
@@ -19,13 +21,16 @@ import java.util.UUID;
 /** Hazelcast client mode. Client-side Vert.x nodes are tracked in {@code __vertx.nodeInfo}. */
 public final class ClientMode implements HazelcastMode {
 
-  private final ClientConfig config;
+  private ClientConfig config;
   private HazelcastInstance instance;
   private String nodeId;
 
   @Override
   public String nodeId() { return nodeId; }
   private final NodeRegistry registry = new NodeRegistry();
+
+  /** Load client XML when the mode starts. */
+  public ClientMode() { }
 
   public ClientMode(ClientConfig config) {
     this.config = Objects.requireNonNull(config);
@@ -36,10 +41,29 @@ public final class ClientMode implements HazelcastMode {
   }
 
   @Override
+  public void validateConfiguration() { ConfigUtil.validateMode("client", false); }
+
+  @Override
   public HazelcastInstance start(HazelcastClusterManager manager) {
+    validateConfiguration();
+    if (config == null) config = ConfigUtil.loadClientConfig();
     nodeId = UUID.randomUUID().toString();
     instance = HazelcastClient.newHazelcastClient(config);
-    return instance;
+    try {
+      // Install member-side settings before requesting any distributed objects.
+      instance.getConfig().addMapConfig(new MapConfig("__vertx.haInfo").setBackupCount(1));
+      instance.getConfig().addMapConfig(new MapConfig("__vertx.nodeInfo").setBackupCount(1));
+      instance.getConfig().addMultiMapConfig(new MultiMapConfig("__vertx.subs")
+        .setBackupCount(1).setValueCollectionType(MultiMapConfig.ValueCollectionType.SET));
+      return instance;
+    } catch (RuntimeException e) {
+      try {
+        stop();
+      } catch (RuntimeException shutdownFailure) {
+        e.addSuppressed(shutdownFailure);
+      }
+      throw new IllegalStateException("Cannot install Vert.x map and multimap configuration on the Hazelcast cluster", e);
+    }
   }
 
   @Override
