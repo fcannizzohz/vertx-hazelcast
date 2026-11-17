@@ -41,12 +41,34 @@ public final class ClientMode implements HazelcastMode {
   }
 
   @Override
-  public void validateConfiguration() { ConfigUtil.validateMode("client", false); }
+  public void validateConfiguration() {
+    ConfigUtil.validateMode("client", false);
+    if (config == null) config = ConfigUtil.loadClientConfig();
+    var network = config.getNetworkConfig();
+    boolean addresses = !network.getAddresses().isEmpty();
+    if (network.getAddresses().stream().anyMatch(address -> address == null || address.isBlank())) {
+      throw new IllegalArgumentException("Client member addresses must not be blank");
+    }
+    var discovery = network.getDiscoveryConfig();
+    boolean configuredDiscovery = !discovery.getDiscoveryStrategyConfigs().isEmpty()
+      || discovery.getDiscoveryServiceProvider() != null
+      || network.getAwsConfig().isEnabled()
+      || network.getAzureConfig().isEnabled()
+      || network.getGcpConfig().isEnabled()
+      || network.getKubernetesConfig().isEnabled()
+      || network.getEurekaConfig().isEnabled()
+      || network.getCloudConfig().isEnabled();
+    // Auto-detection is enabled by default in ClientConfig, so it is not explicit configuration.
+    if (!addresses && !configuredDiscovery) {
+      throw new IllegalArgumentException("Client mode requires explicit member addresses or a configured discovery provider. "
+        + "Set vertx.hazelcast.client.config, provide client-cluster.xml, or inject a ClientConfig with a connection target. "
+        + "The packaged default-client-cluster.xml is a template and does not select a cluster.");
+    }
+  }
 
   @Override
   public HazelcastInstance start(HazelcastClusterManager manager) {
     validateConfiguration();
-    if (config == null) config = ConfigUtil.loadClientConfig();
     nodeId = UUID.randomUUID().toString();
     instance = HazelcastClient.newHazelcastClient(config);
     try {

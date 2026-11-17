@@ -83,6 +83,18 @@ public class ClientClusterTest {
   }
 
   @Test
+  public void missingConnectionTargetFailsBeforeCreatingAClient() throws Exception {
+    ClientConfig config = new ClientConfig().setInstanceName("unconfigured-it-" + UUID.randomUUID());
+    HazelcastClusterManager manager = new HazelcastClusterManager(new ClientMode(config));
+    ExecutionException failure = assertThrows(ExecutionException.class,
+      () -> await(Vertx.builder().withClusterManager(manager).buildClustered()));
+    assertTrue(failure.getCause().getMessage().contains("explicit member addresses"));
+    assertFalse(manager.isActive());
+    assertNull(manager.getHazelcastInstance());
+    assertNull(HazelcastClient.getHazelcastClientByName(config.getInstanceName()));
+  }
+
+  @Test
   public void twoClientsDiscoverAndCommunicateThenCleanUpTheirRegistrations() throws Exception {
     HazelcastClusterManager first = startClient();
     HazelcastClusterManager second = startClient();

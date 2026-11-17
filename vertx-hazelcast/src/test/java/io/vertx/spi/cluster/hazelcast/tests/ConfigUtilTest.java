@@ -62,12 +62,59 @@ public class ConfigUtilTest {
 
   @Test
   public void packagedClientDefaultAndAutomaticModeSelection() {
-    assertEquals("dev", ConfigUtil.loadClientConfig().getClusterName());
+    ClientConfig template = ConfigUtil.loadClientConfig();
+    assertTrue(template.getNetworkConfig().getAddresses().isEmpty());
+    assertFalse(template.getNetworkConfig().getAutoDetectionConfig().isEnabled());
     System.setProperty("vertx.hazelcast.mode", "client");
     assertNull(new HazelcastClusterManager().getConfig());
     assertNull(new HazelcastClusterManager().getClientConfig()); // loaded lazily at join
     System.setProperty("vertx.hazelcast.mode", "invalid");
     assertThrows(IllegalArgumentException.class, () -> new HazelcastClusterManager().getConfig());
+  }
+
+  @Test
+  public void clientModeRejectsImplicitConnectionDefaults() {
+    IllegalArgumentException error = assertThrows(IllegalArgumentException.class,
+      () -> new ClientMode().validateConfiguration());
+    assertTrue(error.getMessage().contains("explicit member addresses"));
+    assertTrue(error.getMessage().contains("vertx.hazelcast.client.config"));
+    // Hazelcast's programmatic defaults also have no explicitly selected target.
+    assertThrows(IllegalArgumentException.class,
+      () -> new ClientMode(new ClientConfig()).validateConfiguration());
+  }
+
+  @Test
+  public void clientModeAcceptsExplicitLocalhostAndRejectsBlankAddresses() {
+    ClientConfig config = new ClientConfig();
+    config.getNetworkConfig().addAddress("127.0.0.1:5701");
+    new ClientMode(config).validateConfiguration();
+    config.getNetworkConfig().setAddresses(java.util.List.of(" "));
+    assertThrows(IllegalArgumentException.class, () -> new ClientMode(config).validateConfiguration());
+  }
+
+  @Test
+  public void clientModeAcceptsExplicitDiscoveryWithoutMemberAddresses() {
+    ClientConfig kubernetes = new ClientConfig();
+    kubernetes.getNetworkConfig().getKubernetesConfig().setEnabled(true);
+    new ClientMode(kubernetes).validateConfiguration();
+    ClientConfig custom = new ClientConfig();
+    custom.getNetworkConfig().getDiscoveryConfig().addDiscoveryStrategyConfig(
+      new com.hazelcast.config.DiscoveryStrategyConfig("example.CustomDiscoveryStrategy"));
+    new ClientMode(custom).validateConfiguration();
+    ClientConfig cloud = new ClientConfig();
+    cloud.getNetworkConfig().getCloudConfig().setEnabled(true).setDiscoveryToken("explicit-token");
+    new ClientMode(cloud).validateConfiguration();
+  }
+
+  @Test
+  public void clientXmlMustSelectConnectionTargetEvenWhenClusterNameIsPresent() throws Exception {
+    Path file = directory.resolve("client.xml");
+    Files.writeString(file, xml(true, "production"));
+    System.setProperty(properties[2], file.toString());
+    assertThrows(IllegalArgumentException.class, () -> new ClientMode().validateConfiguration());
+    Files.writeString(file, "<hazelcast-client xmlns=\"http://www.hazelcast.com/schema/client-config\">"
+      + "<network><cluster-members><address>members.example:5701</address></cluster-members></network></hazelcast-client>");
+    new ClientMode().validateConfiguration();
   }
 
   @Test

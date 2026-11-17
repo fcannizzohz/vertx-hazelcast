@@ -36,7 +36,10 @@ public final class ConfigUtil {
       stream -> new XmlConfigBuilder(stream).build());
   }
 
-  /** Load client XML from the explicit property, classpath override, or packaged default. */
+  /**
+   * Load client XML from the explicit property, classpath override, or packaged template.
+   * The template has no connection target; configure addresses or discovery before starting client mode.
+   */
   public static ClientConfig loadClientConfig() {
     return load("vertx.hazelcast.client.config", "client-cluster.xml", "default-client-cluster.xml",
       stream -> new XmlClientConfigBuilder(stream).build());

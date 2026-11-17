@@ -77,7 +77,7 @@ Member and client configurations use separate XML schemas and files:
 |Source |Member mode |Client mode
 |Explicit location property |`vertx.hazelcast.config` |`vertx.hazelcast.client.config`
 |Classpath override |`cluster.xml` |`client-cluster.xml`
-|Packaged default |`default-cluster.xml` |`default-client-cluster.xml`
+|Packaged file |`default-cluster.xml` |`default-client-cluster.xml` (template)
 |XML root |`hazelcast` |`hazelcast-client`
 |Java configuration type |`Config` |`ClientConfig`
 |===
@@ -89,8 +89,13 @@ Configuration precedence within the selected mode is:
 . The mode's override file at the classpath root.
 . The mode's default packaged in the jar.
 
-The packaged member configuration uses multicast. The packaged client configuration connects to `127.0.0.1:5701`
-using cluster name `dev`. Customize the client configuration for remote addresses, discovery, authentication, or TLS.
+The packaged member configuration uses multicast. The packaged client configuration is a template with no
+connection target and automatic detection disabled. Selecting client mode requires explicitly configured member
+addresses or an enabled discovery provider in XML or `ClientConfig`. A cluster name alone is insufficient.
+An otherwise unconfigured `new ClientConfig()` is also rejected, even though Hazelcast enables automatic detection
+by default. Configure a specific discovery provider instead of relying on that default.
+`ConfigUtil.loadClientConfig()` can return the template for customization; attempting to start it without a target
+fails with a configuration error before creating a Hazelcast client.
 
 Both location properties accept a filesystem path or a `classpath:` resource:
 
@@ -168,6 +173,8 @@ The manager rejects these combinations before starting Hazelcast:
 * Member address properties `hazelcast.local.localAddress` or `hazelcast.local.publicAddress` in client mode.
   Configure the Vert.x event-bus bind and public addresses separately in client mode.
 * XML location properties with an externally supplied member instance: configure that instance before passing it in.
+* Client mode without member addresses or an enabled discovery provider, including XML that only sets a cluster name.
+* Blank member addresses in client configuration.
 * Applying member configuration to client mode or replacing an explicitly configured mode through `setClientConfig`.
 * Changing configuration after the manager has joined.
 
@@ -247,6 +254,32 @@ The mode owns the Hazelcast lifecycle. Inject `new MemberMode(config)` for an ow
 `new MemberMode(existingInstance)` for an externally owned member, or `new ClientMode(clientConfig)` for an owned client.
 Closing Vert.x stops owned instances; an externally supplied member stays running.
 
+=== Local development example
+
+For development with an already running member on the same host, save this explicit configuration as `client-dev.xml`:
+
+[source,xml]
+----
+<hazelcast-client xmlns="http://www.hazelcast.com/schema/client-config">
+  <cluster-name>dev</cluster-name>
+  <network>
+    <cluster-members>
+      <address>127.0.0.1:5701</address>
+    </cluster-members>
+  </network>
+</hazelcast-client>
+----
+
+[source,bash]
+----
+java -Dvertx.hazelcast.mode=client -Dvertx.hazelcast.client.config=client-dev.xml -jar ... -cluster
+----
+
+This deliberately selects the local `dev` cluster. Supply deployment-specific addresses or discovery configuration
+for a deployed application. The plugin never starts a server when selecting client mode.
+
+=== Client startup requirements
+
 Client mode requires an existing Hazelcast member cluster. The client does not store data partitions or act as a
 Hazelcast member; it connects to the cluster over the network. Vert.x node membership is tracked in the shared
 `__vertx.nodeInfo` map, so all participating Vert.x nodes must use this cluster manager version and the cluster
@@ -296,7 +329,7 @@ Here `cluster.xml` is the member configuration, including the maps and multimap 
 name used by the client. The `hazelcast.config` property in this command configures the standalone Hazelcast
 process. For container or service deployments, add the same runtime jars to the member process classpath.
 
-==== Client readiness
+=== Client readiness
 
 The provided cluster health check uses partition safety in member mode. In client mode it performs a remote read
 of this Vert.x node's registry entry to confirm connectivity and registration. This client check does not assert

@@ -7,10 +7,8 @@
                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
                   xsi:schemaLocation="http://www.hazelcast.com/schema/client-config
                   https://www.hazelcast.com/schema/client-config/hazelcast-client-config-5.6.xsd">
-  <cluster-name>dev</cluster-name>
+  <!-- Template only: explicitly configure member addresses or a discovery provider before starting. -->
   <network>
-    <cluster-members>
-      <address>127.0.0.1:5701</address>
-    </cluster-members>
+    <auto-detection enabled="false"/>
   </network>
 </hazelcast-client>
