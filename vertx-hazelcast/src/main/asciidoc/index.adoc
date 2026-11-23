@@ -447,12 +447,17 @@ Peers that died during the restart do not produce `nodeLeft` callbacks when a ne
 
 The external members need `vertx-hazelcast` and its runtime dependencies at the same version as the application.
 Map configuration alone is insufficient. Shared counters submit entry processors whose implementation is in
-`HazelcastCounter`; the partition owner must be able to load that class and its dependencies. The internal node
-and subscription maps also contain Vert.x serialization classes. Install these libraries on *every* member before
+`HazelcastCounter`; the partition owner must be able to load that class and its dependencies. Subscription cleanup
+runs `SubsMapHelper.RemoveSubscriptions` on a member using the shared `__vertx.subs.cleanup` executor. Members
+must be able to load this task, and secured clusters must permit the client to submit tasks to that executor.
+The task filters and removes registrations on the member, returning only completion to the observer. It scans
+addresses one at a time; it does not transfer the complete subscription table to every observing Vert.x node.
+The internal node and subscription maps also contain Vert.x serialization classes. Install these libraries on *every* member before
 starting the cluster, including members added later.
 
 During a rolling upgrade, update `vertx-hazelcast` on every member before upgrading clients: client node-info
-updates execute `ClientMode.UpdateNodeInfo` on members and fail if a member cannot load that class.
+updates execute `ClientMode.UpdateNodeInfo` and subscription cleanup executes `SubsMapHelper.RemoveSubscriptions`
+on members; these operations fail if a member cannot load the corresponding class.
 
 For a standalone member, save this as `pom.xml` in a separate directory:
 
