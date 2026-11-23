@@ -122,12 +122,15 @@ public class HazelcastClusterManager implements ClusterManager, LifecycleListene
     explicitMode = true;
   }
 
+  /**
+   * Create a manager using a caller-owned Hazelcast member.
+   *
+   * @param instance the existing member, not null
+   * @throws IllegalArgumentException if the supplied instance is a Hazelcast client
+   */
   public HazelcastClusterManager(HazelcastInstance instance) {
-    this();
-    Objects.requireNonNull(instance, "The Hazelcast instance cannot be null.");
+    this(new MemberMode(Objects.requireNonNull(instance, "The Hazelcast instance cannot be null.")));
     hazelcast = instance;
-    mode = new MemberMode(instance);
-    explicitMode = true;
   }
 
   /** Create a manager with an explicitly selected Hazelcast lifecycle mode. */

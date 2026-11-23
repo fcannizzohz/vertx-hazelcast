@@ -11,20 +11,25 @@ package io.vertx.spi.cluster.hazelcast.tests;
 import com.hazelcast.client.config.ClientConfig;
 import com.hazelcast.config.Config;
 import io.vertx.spi.cluster.hazelcast.ClientMode;
-import io.vertx.spi.cluster.hazelcast.MemberMode;
 import io.vertx.spi.cluster.hazelcast.ConfigUtil;
 import io.vertx.spi.cluster.hazelcast.HazelcastClusterManager;
+import io.vertx.spi.cluster.hazelcast.MemberMode;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.net.URLClassLoader;
 import java.util.HashMap;
 import java.util.Map;
 
-import static org.junit.Assert.*;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
 /**
  * Configuration tests require no Hazelcast instance or network sockets.
@@ -223,10 +228,15 @@ public class ConfigUtilTest {
   @Test
   public void externalMembersRejectXmlAndReplacementConfig() {
     Config config = new Config();
+    var member = java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
+      new Class<?>[] {com.hazelcast.cluster.Member.class}, (proxy, method, args) -> {
+        throw new AssertionError("Unexpected member call: " + method.getName());
+      });
     var instance = (com.hazelcast.core.HazelcastInstance) java.lang.reflect.Proxy.newProxyInstance(
       getClass().getClassLoader(), new Class<?>[] {com.hazelcast.core.HazelcastInstance.class},
       (proxy, method, args) -> {
         if (method.getName().equals("getConfig")) return config;
+        if (method.getName().equals("getLocalEndpoint")) return member;
         throw new AssertionError("Unexpected call: " + method.getName());
       });
     MemberMode mode = new MemberMode(instance);

@@ -205,7 +205,8 @@ The bind address and public address (the address advertised to other members) ca
 == Reusing an existing embedded Hazelcast member
 
 You can pass an already running Hazelcast member `HazelcastInstance` in the same JVM to the cluster manager.
-This constructor expects a member, even though Hazelcast clients also implement `HazelcastInstance`:
+This constructor expects a member, even though Hazelcast clients also implement `HazelcastInstance`. Supplying a
+client is rejected immediately with `IllegalArgumentException`; use `ClientMode(ClientConfig)` to create an owned client instead:
 
 [source,$lang]
 ----

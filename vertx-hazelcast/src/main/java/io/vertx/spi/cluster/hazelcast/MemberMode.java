@@ -8,6 +8,8 @@
 
 package io.vertx.spi.cluster.hazelcast;
 
+import com.hazelcast.client.HazelcastClientNotActiveException;
+import com.hazelcast.cluster.Member;
 import com.hazelcast.config.Config;
 import com.hazelcast.core.Hazelcast;
 import com.hazelcast.core.HazelcastInstance;
@@ -27,6 +29,8 @@ import java.util.concurrent.RejectedExecutionException;
 public final class MemberMode implements HazelcastMode, com.hazelcast.cluster.InitialMembershipListener {
 
   private static final Logger log = LoggerFactory.getLogger(MemberMode.class);
+  private static final String SUPPLIED_CLIENT_ERROR = "A Hazelcast member is required; supplied Hazelcast clients are not supported. "
+    + "Use new ClientMode(clientConfig) to create a manager-owned client.";
 
   private Config config;
   private final java.util.function.Function<Config, HazelcastInstance> instanceFactory;
@@ -52,8 +56,13 @@ public final class MemberMode implements HazelcastMode, com.hazelcast.cluster.In
   }
 
   public MemberMode(HazelcastInstance instance) {
-    this.instanceFactory = Hazelcast::newHazelcastInstance;
     this.provided = java.util.Objects.requireNonNull(instance);
+    try {
+      if (!(instance.getLocalEndpoint() instanceof Member)) throw new IllegalArgumentException(SUPPLIED_CLIENT_ERROR);
+    } catch (HazelcastClientNotActiveException failure) {
+      throw new IllegalArgumentException(SUPPLIED_CLIENT_ERROR, failure);
+    }
+    this.instanceFactory = Hazelcast::newHazelcastInstance;
     this.config = instance.getConfig();
   }
 

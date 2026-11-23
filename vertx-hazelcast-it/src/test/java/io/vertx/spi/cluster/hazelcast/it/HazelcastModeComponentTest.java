@@ -18,9 +18,9 @@ import com.hazelcast.core.LifecycleEvent;
 import com.hazelcast.core.LifecycleService;
 import com.hazelcast.map.IMap;
 import com.hazelcast.test.TestEnvironment;
-import io.vertx.core.VertxException;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
+import io.vertx.core.VertxException;
 import io.vertx.core.spi.cluster.RegistrationListener;
 import io.vertx.spi.cluster.hazelcast.ClientMode;
 import io.vertx.spi.cluster.hazelcast.HazelcastClusterManager;
@@ -40,10 +40,17 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.Supplier;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
-import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 /**
  * Real Hazelcast engines using the test factory's in-memory network, without Vert.x sockets.
@@ -76,6 +83,35 @@ public class HazelcastModeComponentTest {
     config.getNetworkConfig().addAddress(address.getHost() + ":" + address.getPort());
     config.getConnectionStrategyConfig().getConnectionRetryConfig().setClusterConnectTimeoutMillis(3000);
     return config;
+  }
+
+  @Test
+  public void suppliedClientsAreRejectedAtConstructionWithoutClosingThem() {
+    HazelcastInstance member = factory.newHazelcastInstance(memberConfig());
+    HazelcastInstance client = factory.newHazelcastClient(clientConfig(member));
+    HazelcastInstance wrapped = (HazelcastInstance) Proxy.newProxyInstance(HazelcastInstance.class.getClassLoader(),
+      new Class<?>[] {HazelcastInstance.class}, (proxy, method, args) -> {
+        if (method.getName().equals("getLocalEndpoint")) return client.getLocalEndpoint();
+        throw new AssertionError("The client must be rejected before calling " + method.getName());
+      });
+    for (HazelcastInstance candidate : new HazelcastInstance[] {client, wrapped}) {
+      IllegalArgumentException modeFailure = assertThrows(IllegalArgumentException.class, () -> new MemberMode(candidate));
+      IllegalArgumentException managerFailure = assertThrows(IllegalArgumentException.class,
+        () -> new HazelcastClusterManager(candidate));
+      assertEquals(modeFailure.getMessage(), managerFailure.getMessage());
+      assertTrue(managerFailure.getMessage().contains("Hazelcast member is required"));
+      assertTrue(managerFailure.getMessage().contains("ClientMode(clientConfig)"));
+      assertTrue(client.getLifecycleService().isRunning(), "Rejecting caller-owned input must not close it");
+    }
+    client.<String, String>getMap("caller-owned").put("key", "still usable");
+    assertEquals("still usable", member.getMap("caller-owned").get("key"));
+    client.shutdown();
+    for (HazelcastInstance candidate : new HazelcastInstance[] {client, wrapped}) {
+      assertTrue(assertThrows(IllegalArgumentException.class, () -> new MemberMode(candidate)).getMessage()
+        .contains("ClientMode(clientConfig)"));
+      assertTrue(assertThrows(IllegalArgumentException.class, () -> new HazelcastClusterManager(candidate)).getMessage()
+        .contains("ClientMode(clientConfig)"));
+    }
   }
 
   @Test
