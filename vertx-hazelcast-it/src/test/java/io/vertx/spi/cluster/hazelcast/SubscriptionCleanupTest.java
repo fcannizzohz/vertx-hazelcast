@@ -145,11 +145,34 @@ public class SubscriptionCleanupTest {
     } finally { helper.close(); }
   }
 
+  @ParameterizedTest
+  @EnumSource(Mode.class)
+  void cleanupWaitIsBoundedEvenWhenTheWaitingThreadIsInterrupted(Mode mode) {
+    AtomicInteger submissions = new AtomicInteger();
+    SubsMapHelper helper = helper(observer(mode), submissions, null, true);
+    try {
+      Thread waiting = Thread.currentThread();
+      // Interrupt during the wait, not before: a Hazelcast client rejects proxy calls from an interrupted thread.
+      CompletableFuture.runAsync(waiting::interrupt, CompletableFuture.delayedExecutor(100, TimeUnit.MILLISECONDS));
+      long start = System.nanoTime();
+      VertxException failure = assertThrows(VertxException.class, () -> helper.removeAllForNodes(Set.of("dead"), 500));
+      long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+      assertTrue(Thread.interrupted(), "The interrupt must be restored");
+      assertTrue(failure.getMessage().contains("Timed out"), failure.getMessage());
+      assertTrue(elapsedMillis < 5000, "Waited " + elapsedMillis + " ms");
+      assertEquals(1, submissions.get());
+    } finally { helper.close(); }
+  }
+
   private static HazelcastRegistrationInfo registration(String nodeId, long sequence) {
     return new HazelcastRegistrationInfo(new RegistrationInfo(nodeId, sequence, false));
   }
 
   private SubsMapHelper helper(HazelcastInstance observer, AtomicInteger submissions, Throwable firstFailure) {
+    return helper(observer, submissions, firstFailure, false);
+  }
+
+  private SubsMapHelper helper(HazelcastInstance observer, AtomicInteger submissions, Throwable firstFailure, boolean hang) {
     HazelcastInstance guarded = (HazelcastInstance) Proxy.newProxyInstance(HazelcastInstance.class.getClassLoader(),
       new Class<?>[] {HazelcastInstance.class}, (proxy, method, args) -> {
         try {
@@ -167,6 +190,10 @@ public class SubscriptionCleanupTest {
           if (method.getName().equals("getExecutorService")) {
             return Proxy.newProxyInstance(IExecutorService.class.getClassLoader(), new Class<?>[] {IExecutorService.class},
               (executorProxy, executorMethod, executorArgs) -> {
+                if (executorMethod.getName().equals("submit") && hang) {
+                  submissions.incrementAndGet();
+                  return new CompletableFuture<Void>();
+                }
                 if (executorMethod.getName().equals("submit") && submissions.getAndIncrement() == 0 && firstFailure != null) {
                   return CompletableFuture.failedFuture(firstFailure);
                 }

@@ -48,6 +48,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -60,6 +62,7 @@ public class SubsMapHelper implements EntryListener<String, HazelcastRegistratio
 
   private static final Logger log = LoggerFactory.getLogger(SubsMapHelper.class);
   private static final String CLEANUP_EXECUTOR = "__vertx.subs.cleanup";
+  private static final long CLEANUP_TIMEOUT_MILLIS = TimeUnit.SECONDS.toMillis(30);
 
   private final HazelcastInstance hazelcast;
   private final Throttling throttling;
@@ -169,18 +172,32 @@ public class SubsMapHelper implements EntryListener<String, HazelcastRegistratio
   }
 
   public void removeAllForNodes(Set<String> nodeIds) {
+    removeAllForNodes(nodeIds, CLEANUP_TIMEOUT_MILLIS);
+  }
+
+  /**
+   * Remove the registrations of departed nodes on a member and wait at most {@code timeoutMillis} for completion,
+   * retries included. On timeout the task may still finish on the member; the caller is told it did not complete.
+   */
+  public void removeAllForNodes(Set<String> nodeIds, long timeoutMillis) {
     if (nodeIds.isEmpty()) return;
+    long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
     boolean interrupted = false;
     try {
       while (true) {
         Future<Void> cleanup = hazelcast.getExecutorService(CLEANUP_EXECUTOR).submit(new RemoveSubscriptions(nodeIds));
         while (true) {
+          long remaining = deadline - System.nanoTime();
           try {
-            cleanup.get();
+            if (remaining <= 0) throw new TimeoutException();
+            cleanup.get(remaining, TimeUnit.NANOSECONDS);
             return;
           } catch (InterruptedException ignore) {
-            // Cleanup must finish before departure notification or leave completes.
+            // Keep waiting within the deadline: departure notification and leave should follow a finished cleanup.
             interrupted = true;
+          } catch (TimeoutException timeout) {
+            throw new VertxException("Timed out after " + timeoutMillis + " ms removing subscriptions for departed nodes "
+              + nodeIds, true);
           } catch (ExecutionException failure) {
             if ((failure instanceof MemberLeftException || failure.getCause() instanceof MemberLeftException)
               && hazelcast.getLifecycleService().isRunning() && !hazelcast.getCluster().getMembers().isEmpty()) {

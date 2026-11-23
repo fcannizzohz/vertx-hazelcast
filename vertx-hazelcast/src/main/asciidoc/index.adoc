@@ -466,6 +466,8 @@ If the cleanup task fails (for example the member cannot load it, the executor r
 the error is logged and departure handling continues: `nodeLeft`, HA failover and registration cache invalidation
 still happen, but the departed node's registrations remain in `__vertx.subs`. Fix the cause
 of the failure; the error log names the affected node ids.
+An observer waits at most 30 seconds for the cleanup task; after that it logs the timeout and continues departure
+handling while the task may still finish on the member.
 Client bootstrap also runs `ClientMode.ConfigureVertxObjects` on every member through the `__vertx.config` executor
 to inspect configuration and install missing defaults; secured clusters must permit submissions to this executor.
 The internal node and subscription maps also contain Vert.x serialization classes. Install these libraries on *every* member before
