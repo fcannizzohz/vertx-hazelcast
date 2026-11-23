@@ -457,6 +457,10 @@ runs `SubsMapHelper.RemoveSubscriptions` on a member using the shared `__vertx.s
 must be able to load this task, and secured clusters must permit the client to submit tasks to that executor.
 The task filters and removes registrations on the member, returning only completion to the observer. It scans
 addresses one at a time; it does not transfer the complete subscription table to every observing Vert.x node.
+If the cleanup task fails (for example the member cannot load it, the executor rejects it, or permissions deny it),
+the error is logged and departure handling continues: `nodeLeft`, HA failover and registration cache invalidation
+still happen, but the departed node's registrations remain in `__vertx.subs`. Fix the cause
+of the failure; the error log names the affected node ids.
 Client bootstrap also runs `ClientMode.ConfigureVertxObjects` on every member through the `__vertx.config` executor
 to inspect configuration and install missing defaults; secured clusters must permit submissions to this executor.
 The internal node and subscription maps also contain Vert.x serialization classes. Install these libraries on *every* member before

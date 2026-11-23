@@ -411,7 +411,7 @@ public class HazelcastClusterManager implements ClusterManager, LifecycleListene
         }
       }
 
-      cleanSubs(ids);
+      cleanSubsForDepartedNodes(ids);
       // Removal/expiry already deleted the old entry. Removing it again could delete a replacement.
       synchronized (registrationLock) {
         NodeInfo currentNodeInfo;
@@ -441,6 +441,18 @@ public class HazelcastClusterManager implements ClusterManager, LifecycleListene
 
   void cleanSubs(Set<String> ids) {
     subsMapHelper.removeAllForNodes(ids);
+  }
+
+  /**
+   * Cleanup is idempotent and best effort: a failure must not prevent departure notification, otherwise HA failover
+   * and registration cache invalidation never happen for the departed nodes.
+   */
+  private void cleanSubsForDepartedNodes(Set<String> ids) {
+    try {
+      cleanSubs(ids);
+    } catch (RuntimeException failure) {
+      log.error("Failed to remove subscriptions of departed nodes " + ids + "; continuing with departure notification", failure);
+    }
   }
 
   private void republishOwnSubs() {
@@ -484,7 +496,7 @@ public class HazelcastClusterManager implements ClusterManager, LifecycleListene
     }
     if (!newCluster) {
       previousNodes.removeAll(currentNodes);
-      cleanSubs(previousNodes);
+      cleanSubsForDepartedNodes(previousNodes);
       if (nodeListener != null) previousNodes.forEach(nodeListener::nodeLeft);
     }
     currentNodes.forEach(this::handleMemberAdded);
