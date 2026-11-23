@@ -11,6 +11,7 @@ package io.vertx.spi.cluster.hazelcast.it;
 import com.hazelcast.client.config.ClientConfig;
 import com.hazelcast.client.test.TestHazelcastFactory;
 import com.hazelcast.config.Config;
+import com.hazelcast.config.EvictionPolicy;
 import com.hazelcast.config.MapConfig;
 import com.hazelcast.config.MultiMapConfig;
 import com.hazelcast.core.HazelcastInstance;
@@ -29,6 +30,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Proxy;
@@ -60,6 +63,7 @@ import static org.junit.jupiter.api.Assertions.fail;
  */
 @Timeout(30)
 public class HazelcastModeComponentTest {
+  enum ConfigurationSource { EXACT, WILDCARD, DYNAMIC }
   private TestHazelcastFactory factory;
 
   @BeforeEach
@@ -272,13 +276,21 @@ public class HazelcastModeComponentTest {
 
   @Test
   public void ownedClientBootstrapsInternalConfigurationAndStopsOnlyTheClient() {
-    HazelcastInstance member = factory.newHazelcastInstance(memberConfig());
+    Config config = memberConfig()
+      .addMapConfig(new MapConfig("default").setBackupCount(0).setStatisticsEnabled(false))
+      .addMultiMapConfig(new MultiMapConfig("default").setBackupCount(0)
+        .setValueCollectionType(MultiMapConfig.ValueCollectionType.LIST));
+    HazelcastInstance member = factory.newHazelcastInstance(config);
     ClientMode mode = new ClientMode(clientConfig(member), factory::newHazelcastClient);
     HazelcastInstance client = mode.start(new HazelcastClusterManager(mode));
     assertEquals(1, member.getConfig().findMapConfig("__vertx.nodeInfo").getBackupCount());
     assertEquals(1, member.getConfig().findMapConfig("__vertx.haInfo").getBackupCount());
     assertEquals(MultiMapConfig.ValueCollectionType.SET,
       member.getConfig().findMultiMapConfig("__vertx.subs").getValueCollectionType());
+    assertEquals(0, member.getConfig().findMapConfig("application-map").getBackupCount());
+    assertFalse(member.getConfig().findMapConfig("application-map").isStatisticsEnabled());
+    assertEquals(MultiMapConfig.ValueCollectionType.LIST,
+      member.getConfig().findMultiMapConfig("application-multimap").getValueCollectionType());
     client.<String, String>getMap("component-map").put("key", "value");
     assertEquals("value", member.getMap("component-map").get("key"));
     mode.stop();
@@ -409,20 +421,101 @@ public class HazelcastModeComponentTest {
   }
 
   @Test
-  public void bootstrapConflictClosesTheFactoryCreatedClient() {
-    Config config = memberConfig().addMapConfig(new MapConfig("__vertx.nodeInfo").setBackupCount(2));
+  public void concurrentClientsCanInstallDefaultsOnMultipleMembers() throws Exception {
+    Config config = memberConfig();
+    HazelcastInstance first = factory.newHazelcastInstance(config);
+    HazelcastInstance second = factory.newHazelcastInstance(config);
+    ClientMode mode = new ClientMode(clientConfig(first), factory::newHazelcastClient);
+    ClientMode another = new ClientMode(clientConfig(first), factory::newHazelcastClient);
+    try {
+      CompletableFuture.allOf(
+        CompletableFuture.runAsync(() -> mode.start(new HazelcastClusterManager(mode))),
+        CompletableFuture.runAsync(() -> another.start(new HazelcastClusterManager(another)))
+      ).get(10, TimeUnit.SECONDS);
+      for (HazelcastInstance member : new HazelcastInstance[] {first, second}) {
+        for (String name : java.util.List.of("__vertx.haInfo", "__vertx.nodeInfo", "__vertx.clusterInfo")) {
+          assertEquals(name, member.getConfig().findMapConfig(name).getName());
+          assertEquals(1, member.getConfig().findMapConfig(name).getBackupCount());
+        }
+        assertEquals(1, member.getConfig().findMultiMapConfig("__vertx.subs").getBackupCount());
+        assertEquals(MultiMapConfig.ValueCollectionType.SET,
+          member.getConfig().findMultiMapConfig("__vertx.subs").getValueCollectionType());
+      }
+    } finally {
+      try { mode.stop(); }
+      finally { another.stop(); }
+    }
+  }
+
+  @ParameterizedTest
+  @EnumSource(ConfigurationSource.class)
+  void bootstrapPreservesCustomConfigurationOnEveryMember(ConfigurationSource source) {
+    Config config = memberConfig();
+    if (source != ConfigurationSource.DYNAMIC) customizeInternalObjects(config, source == ConfigurationSource.WILDCARD);
+    HazelcastInstance first = factory.newHazelcastInstance(config);
+    HazelcastInstance second = factory.newHazelcastInstance(config);
+    if (source == ConfigurationSource.DYNAMIC) customizeInternalObjects(first.getConfig(), false);
+    ClientMode mode = new ClientMode(clientConfig(first), factory::newHazelcastClient);
+    ClientMode another = new ClientMode(clientConfig(first), factory::newHazelcastClient);
+    try {
+      mode.start(new HazelcastClusterManager(mode));
+      another.start(new HazelcastClusterManager(another));
+      for (HazelcastInstance member : new HazelcastInstance[] {first, second}) {
+        for (String name : java.util.List.of("__vertx.haInfo", "__vertx.nodeInfo", "__vertx.clusterInfo")) {
+          MapConfig actual = member.getConfig().findMapConfig(name);
+          assertEquals(source == ConfigurationSource.WILDCARD ? "__vertx.*" : name, actual.getName());
+          assertEquals(2, actual.getBackupCount());
+          assertFalse(actual.isStatisticsEnabled());
+          assertEquals(EvictionPolicy.LRU, actual.getEvictionConfig().getEvictionPolicy());
+          assertEquals(1000, actual.getEvictionConfig().getSize());
+        }
+        MultiMapConfig actual = member.getConfig().findMultiMapConfig("__vertx.subs");
+        assertEquals(source == ConfigurationSource.WILDCARD ? "__vertx.*" : "__vertx.subs", actual.getName());
+        assertEquals(2, actual.getBackupCount());
+        assertFalse(actual.isStatisticsEnabled());
+        assertFalse(actual.isBinary());
+        assertEquals(MultiMapConfig.ValueCollectionType.SET, actual.getValueCollectionType());
+      }
+    } finally {
+      try { mode.stop(); }
+      finally { another.stop(); }
+    }
+  }
+
+  private void customizeInternalObjects(Config config, boolean wildcard) {
+    for (String name : wildcard ? java.util.List.of("__vertx.*")
+      : java.util.List.of("__vertx.haInfo", "__vertx.nodeInfo", "__vertx.clusterInfo")) {
+      MapConfig map = new MapConfig(name).setBackupCount(2).setStatisticsEnabled(false);
+      map.getEvictionConfig().setEvictionPolicy(EvictionPolicy.LRU).setSize(1000);
+      config.addMapConfig(map);
+    }
+    config.addMultiMapConfig(new MultiMapConfig(wildcard ? "__vertx.*" : "__vertx.subs")
+      .setBackupCount(2).setStatisticsEnabled(false).setBinary(false));
+  }
+
+  @ParameterizedTest
+  @EnumSource(ConfigurationSource.class)
+  void bootstrapConflictClosesTheFactoryCreatedClient(ConfigurationSource source) {
+    Config config = memberConfig();
+    MultiMapConfig subscriptions = new MultiMapConfig(source == ConfigurationSource.WILDCARD ? "__vertx.*" : "__vertx.subs")
+      .setValueCollectionType(MultiMapConfig.ValueCollectionType.LIST);
+    if (source != ConfigurationSource.DYNAMIC) config.addMultiMapConfig(subscriptions);
     HazelcastInstance member = factory.newHazelcastInstance(config);
+    if (source == ConfigurationSource.DYNAMIC) member.getConfig().addMultiMapConfig(subscriptions);
     AtomicReference<HazelcastInstance> created = new AtomicReference<>();
     ClientMode mode = new ClientMode(clientConfig(member), clientConfig -> {
       HazelcastInstance client = factory.newHazelcastClient(clientConfig);
       created.set(client);
       return client;
     });
-    assertThrows(IllegalStateException.class, () -> mode.start(new HazelcastClusterManager(mode)));
+    Throwable failure = assertThrows(IllegalStateException.class, () -> mode.start(new HazelcastClusterManager(mode)));
+    while (failure.getCause() != null) failure = failure.getCause();
+    assertTrue(failure.getMessage().contains("__vertx.subs must use SET values; found LIST"));
     assertNotNull(created.get());
     assertFalse(created.get().getLifecycleService().isRunning());
     assertTrue(member.getLifecycleService().isRunning());
-    assertEquals(2, member.getConfig().findMapConfig("__vertx.nodeInfo").getBackupCount());
+    assertEquals(MultiMapConfig.ValueCollectionType.LIST,
+      member.getConfig().findMultiMapConfig("__vertx.subs").getValueCollectionType());
   }
 
   @Test

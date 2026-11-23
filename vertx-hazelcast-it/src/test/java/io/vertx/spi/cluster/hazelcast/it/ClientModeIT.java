@@ -65,20 +65,20 @@ public class ClientModeIT {
   }
 
   @Test
-  public void clientBootstrapAcceptsMatchingStaticConfigAndRejectsConflicts() {
-    for (String conflictingObject : java.util.List.of("none", "__vertx.haInfo", "__vertx.nodeInfo", "__vertx.subs")) {
-      boolean conflict = !conflictingObject.equals("none");
+  public void clientBootstrapPreservesCompatibleStaticConfigAndRejectsListSubscriptions() {
+    for (String customizedObject : java.util.List.of("none", "__vertx.haInfo", "__vertx.nodeInfo", "__vertx.subs")) {
+      boolean conflict = customizedObject.equals("__vertx.subs");
       String cluster = "client-config-bootstrap-" + UUID.randomUUID();
       Config config = new Config().setClusterName(cluster);
       config.getNetworkConfig().getJoin().getAutoDetectionConfig().setEnabled(false);
       config.getNetworkConfig().getJoin().getMulticastConfig().setEnabled(false);
       config.getNetworkConfig().getInterfaces().setEnabled(true).addInterface("127.0.0.1");
       config.addMapConfig(new com.hazelcast.config.MapConfig("__vertx.haInfo")
-        .setBackupCount(conflictingObject.equals("__vertx.haInfo") ? 2 : 1));
+        .setBackupCount(customizedObject.equals("__vertx.haInfo") ? 2 : 1));
       config.addMapConfig(new com.hazelcast.config.MapConfig("__vertx.nodeInfo")
-        .setBackupCount(conflictingObject.equals("__vertx.nodeInfo") ? 2 : 1));
+        .setBackupCount(customizedObject.equals("__vertx.nodeInfo") ? 2 : 1));
       config.addMultiMapConfig(new com.hazelcast.config.MultiMapConfig("__vertx.subs")
-        .setValueCollectionType(conflictingObject.equals("__vertx.subs")
+        .setValueCollectionType(customizedObject.equals("__vertx.subs")
           ? com.hazelcast.config.MultiMapConfig.ValueCollectionType.LIST
           : com.hazelcast.config.MultiMapConfig.ValueCollectionType.SET));
       HazelcastInstance member = Hazelcast.newHazelcastInstance(config);
@@ -97,16 +97,15 @@ public class ClientModeIT {
           org.junit.jupiter.api.Assertions.assertNull(
             com.hazelcast.client.HazelcastClient.getHazelcastClientByName(clientConfig.getInstanceName()),
             "A rejected bootstrap must close its owned client");
-          if (conflictingObject.equals("__vertx.subs")) {
-            assertEquals(com.hazelcast.config.MultiMapConfig.ValueCollectionType.LIST,
-              member.getConfig().findMultiMapConfig(conflictingObject).getValueCollectionType());
-          } else {
-            assertEquals(2, member.getConfig().findMapConfig(conflictingObject).getBackupCount());
-          }
+          assertEquals(com.hazelcast.config.MultiMapConfig.ValueCollectionType.LIST,
+            member.getConfig().findMultiMapConfig("__vertx.subs").getValueCollectionType());
         } else {
           first.start(new HazelcastClusterManager(first));
           second.start(new HazelcastClusterManager(second));
-          assertEquals(1, member.getConfig().findMapConfig("__vertx.nodeInfo").getBackupCount());
+          assertEquals(customizedObject.equals("__vertx.nodeInfo") ? 2 : 1,
+            member.getConfig().findMapConfig("__vertx.nodeInfo").getBackupCount());
+          assertEquals(customizedObject.equals("__vertx.haInfo") ? 2 : 1,
+            member.getConfig().findMapConfig("__vertx.haInfo").getBackupCount());
         }
       } finally {
         try {

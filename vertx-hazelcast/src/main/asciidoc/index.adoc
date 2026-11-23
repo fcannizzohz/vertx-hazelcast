@@ -351,12 +351,17 @@ for a deployed application. The plugin never starts a server when selecting clie
 Client mode requires an existing Hazelcast member cluster. The client does not store data partitions or act as a
 Hazelcast member; it connects to the cluster over the network. Client-mode Vert.x node membership is tracked in the shared
 `__vertx.nodeInfo` map; member-mode nodes are discovered through Hazelcast membership events in both modes.
-All participating Vert.x nodes must use this cluster manager version and the cluster must permit dynamic
-configuration updates. Before requesting internal distributed objects, client mode installs
-`__vertx.haInfo`, `__vertx.nodeInfo`, and `__vertx.clusterInfo` map configurations with one backup, and the `__vertx.subs` multimap configuration
-with one backup and `SET` values, matching the packaged member defaults. These objects are created lazily when used.
-The configuration updates must be permitted by the cluster's security settings. If existing configurations conflict
-or an update is rejected, client startup fails and its owned client is shut down.
+All participating Vert.x nodes must use this cluster manager version. Before requesting internal distributed objects,
+client mode checks effective configuration on every member. Existing exact-name or wildcard configurations for
+`__vertx.haInfo`, `__vertx.nodeInfo`, `__vertx.clusterInfo`, and `__vertx.subs` are preserved, including their backup,
+statistics, and eviction settings. The subscription multimap must use `SET` values; `LIST` values are rejected with
+an error identifying `__vertx.subs`.
+
+Where no exact-name or wildcard configuration matches, client mode installs the packaged member defaults:
+maps with one backup and a subscription multimap with one backup and `SET` values. A general `default` configuration
+does not count as an explicit configuration for these internal objects. The cluster must permit dynamic configuration
+updates when these defaults need installing. These objects are created lazily when used. If validation or installation
+fails, client startup fails and its owned client is shut down. The same checks run after an external-cluster restart.
 
 `getNodes()` returns a sorted copy of the local discovery snapshot without making Hazelcast calls, including
 while a client is disconnected. The initial snapshot is read during join; membership and registry events update
@@ -452,12 +457,15 @@ runs `SubsMapHelper.RemoveSubscriptions` on a member using the shared `__vertx.s
 must be able to load this task, and secured clusters must permit the client to submit tasks to that executor.
 The task filters and removes registrations on the member, returning only completion to the observer. It scans
 addresses one at a time; it does not transfer the complete subscription table to every observing Vert.x node.
+Client bootstrap also runs `ClientMode.ConfigureVertxObjects` on every member through the `__vertx.config` executor
+to inspect configuration and install missing defaults; secured clusters must permit submissions to this executor.
 The internal node and subscription maps also contain Vert.x serialization classes. Install these libraries on *every* member before
 starting the cluster, including members added later.
 
 During a rolling upgrade, update `vertx-hazelcast` on every member before upgrading clients: client node-info
-updates execute `ClientMode.UpdateNodeInfo` and subscription cleanup executes `SubsMapHelper.RemoveSubscriptions`
-on members; these operations fail if a member cannot load the corresponding class.
+updates execute `ClientMode.UpdateNodeInfo`, bootstrap executes `ClientMode.ConfigureVertxObjects`, and subscription
+cleanup executes `SubsMapHelper.RemoveSubscriptions` on members; these operations fail if a member cannot load the
+corresponding class.
 
 For a standalone member, save this as `pom.xml` in a separate directory:
 

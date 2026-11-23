@@ -13,9 +13,11 @@ import com.hazelcast.client.config.ClientConfig;
 import com.hazelcast.cluster.InitialMembershipEvent;
 import com.hazelcast.cluster.InitialMembershipListener;
 import com.hazelcast.cluster.MembershipEvent;
+import com.hazelcast.config.Config;
 import com.hazelcast.config.MapConfig;
 import com.hazelcast.config.MultiMapConfig;
 import com.hazelcast.core.HazelcastInstance;
+import com.hazelcast.core.HazelcastInstanceAware;
 import com.hazelcast.core.LifecycleEvent;
 import com.hazelcast.map.EntryProcessor;
 import com.hazelcast.map.ExtendedMapEntry;
@@ -35,6 +37,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -195,11 +198,52 @@ public final class ClientMode implements HazelcastMode {
 
   private void installConfiguration() {
     // Repeat bootstrap after a cluster change: dynamic configuration is also lost on a full restart.
-    instance.getConfig().addMapConfig(new MapConfig("__vertx.haInfo").setBackupCount(1));
-    instance.getConfig().addMapConfig(new MapConfig("__vertx.nodeInfo").setBackupCount(1));
-    instance.getConfig().addMapConfig(new MapConfig(CLUSTER_INFO_MAP).setBackupCount(1));
-    instance.getConfig().addMultiMapConfig(new MultiMapConfig("__vertx.subs")
-      .setBackupCount(1).setValueCollectionType(MultiMapConfig.ValueCollectionType.SET));
+    var tasks = instance.getExecutorService("__vertx.config").submitToAllMembers(new ConfigureVertxObjects());
+    for (var task : tasks.values()) {
+      try {
+        task.get();
+      } catch (InterruptedException failure) {
+        Thread.currentThread().interrupt();
+        throw new VertxException("Interrupted while configuring Vert.x objects on Hazelcast members", failure);
+      } catch (ExecutionException failure) {
+        throw new VertxException("Cannot configure Vert.x objects on Hazelcast members", failure.getCause());
+      }
+    }
+  }
+
+  /** Inspect effective member configuration before installing defaults; clients cannot read member configuration. */
+  public static final class ConfigureVertxObjects implements Callable<Void>, HazelcastInstanceAware, DataSerializable {
+    private transient HazelcastInstance hazelcast;
+
+    public ConfigureVertxObjects() { }
+
+    @Override
+    public void setHazelcastInstance(HazelcastInstance hazelcast) { this.hazelcast = hazelcast; }
+
+    @Override
+    public Void call() {
+      Config config = hazelcast.getConfig();
+      for (String name : List.of("__vertx.haInfo", "__vertx.nodeInfo", CLUSTER_INFO_MAP)) {
+        if (config.findMapConfig(name).getName().equals("default")) {
+          config.addMapConfig(new MapConfig(name).setBackupCount(1));
+        }
+      }
+      MultiMapConfig subscriptions = config.findMultiMapConfig("__vertx.subs");
+      if (subscriptions.getName().equals("default")) {
+        config.addMultiMapConfig(new MultiMapConfig("__vertx.subs")
+          .setBackupCount(1).setValueCollectionType(MultiMapConfig.ValueCollectionType.SET));
+      } else if (subscriptions.getValueCollectionType() != MultiMapConfig.ValueCollectionType.SET) {
+        throw new IllegalArgumentException("Hazelcast multimap __vertx.subs must use SET values; found "
+          + subscriptions.getValueCollectionType());
+      }
+      return null;
+    }
+
+    @Override
+    public void writeData(ObjectDataOutput out) { }
+
+    @Override
+    public void readData(ObjectDataInput in) { }
   }
 
   private String readClusterEpoch() {
