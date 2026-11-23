@@ -162,8 +162,16 @@ These loaders follow the XML property, classpath override, and packaged-default 
 ----
 
 Supplying a configuration object bypasses XML loading for that mode, including a matching explicit XML property.
-The existing `HazelcastClusterManager(Config)` constructor remains supported. `setConfig` configures member mode;
-`setClientConfig` selects client mode on a manager that has not already been explicitly configured.
+The existing `HazelcastClusterManager(Config)` constructor remains supported. `setConfig` selects member mode;
+`setClientConfig` selects client mode. Before joining, either setter can replace configuration within the selected
+mode; switching an explicitly selected mode is rejected with the same error in either direction. Externally
+supplied members retain their existing configuration. Both setters reject null configuration.
+
+`getConfig()` and `getClientConfig()` do not select a mode or validate mode-selection properties. The getter for
+the selected mode loads and caches its XML configuration when needed, including before join; the other returns
+null. Modifications to the returned configuration are retained for startup. Reading a getter on an unconfigured
+manager does not prevent selecting either mode with a setter afterwards. Explicit XML loading errors still fail
+fast when that configuration is requested. The built-in modes validate configuration once per join attempt, including retries.
 Prefer constructor injection to select the mode and its configuration together.
 
 === Incompatible settings
@@ -177,8 +185,8 @@ The manager rejects these combinations before starting Hazelcast:
 * XML location properties with an externally supplied member instance: configure that instance before passing it in.
 * Client mode without member addresses or an enabled discovery provider, including XML that only sets a cluster name.
 * Blank member addresses in client configuration.
-* Applying member configuration to client mode or replacing an explicitly configured mode through `setClientConfig`.
-* Changing configuration after the manager has joined.
+* Applying member configuration to explicitly selected client mode, or client configuration to explicitly selected member mode.
+* Changing configuration while the manager is active.
 
 An externally supplied member also rejects replacement configuration objects. Reapplying its existing configuration
 object has no effect on the already running member.

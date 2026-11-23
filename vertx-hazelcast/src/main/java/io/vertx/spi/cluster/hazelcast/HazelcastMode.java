@@ -27,6 +27,9 @@ public interface HazelcastMode {
 
   HazelcastInstance start(HazelcastClusterManager manager);
 
+  /** Start after the manager has validated configuration; built-in modes avoid validating it again. */
+  default HazelcastInstance startValidated(HazelcastClusterManager manager) { return start(manager); }
+
   String nodeId();
 
   void joined(HazelcastClusterManager manager);
@@ -62,8 +65,12 @@ public interface HazelcastMode {
   default com.hazelcast.config.Config memberConfig() { return null; }
 
   default void configureMember(com.hazelcast.config.Config config) {
-    throw new IllegalStateException("This mode does not accept member configuration");
+    throw new IllegalStateException("Cannot switch the selected Hazelcast mode; supply configuration matching that mode");
   }
 
   default com.hazelcast.client.config.ClientConfig clientConfig() { return null; }
+
+  default void configureClient(com.hazelcast.client.config.ClientConfig config) {
+    throw new IllegalStateException("Cannot switch the selected Hazelcast mode; supply configuration matching that mode");
+  }
 }

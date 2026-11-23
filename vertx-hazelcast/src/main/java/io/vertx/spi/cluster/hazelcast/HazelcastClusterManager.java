@@ -85,6 +85,8 @@ public class HazelcastClusterManager implements ClusterManager, LifecycleListene
 
   private HazelcastMode mode;
   private boolean explicitMode;
+  private Config pendingMemberConfig;
+  private ClientConfig pendingClientConfig;
 
   private final Object lifecycleLock = new Object();
   // Serialize remote registration writes without blocking callers reading local manager state.
@@ -93,7 +95,11 @@ public class HazelcastClusterManager implements ClusterManager, LifecycleListene
   private ExecutorService eventExecutor;
 
   private HazelcastMode mode() {
-    if (mode == null) mode = ConfigUtil.defaultMode();
+    if (mode == null) {
+      mode = ConfigUtil.defaultMode();
+      if (mode instanceof MemberMode && pendingMemberConfig != null) mode.configureMember(pendingMemberConfig);
+      if (mode instanceof ClientMode && pendingClientConfig != null) mode.configureClient(pendingClientConfig);
+    }
     return mode;
   }
 
@@ -161,7 +167,7 @@ public class HazelcastClusterManager implements ClusterManager, LifecycleListene
             thread.setDaemon(true);
             return thread;
           });
-          hazelcast = mode.start(this);
+          hazelcast = mode.startValidated(this);
           nodeId = mode.nodeId();
           subsMapHelper = new SubsMapHelper(hazelcast, registrationListener);
           nodeInfoMap = hazelcast.getMap("__vertx.nodeInfo");
@@ -556,12 +562,22 @@ public class HazelcastClusterManager implements ClusterManager, LifecycleListene
   }
 
   /**
-   * Get the Hazelcast config.
+   * Get member configuration without selecting or validating a mode. XML is loaded lazily.
    *
-   * @return a config object
+   * @return the member config, or {@code null} when client mode is selected
    */
   public Config getConfig() {
-    return mode().memberConfig();
+    if (mode != null) {
+      Config config = mode.memberConfig();
+      if (config == null && mode instanceof MemberMode) {
+        config = loadConfig();
+        mode.configureMember(config);
+      }
+      return config;
+    }
+    if ("client".equals(System.getProperty("vertx.hazelcast.mode"))) return null;
+    if (pendingMemberConfig == null) pendingMemberConfig = loadConfig();
+    return pendingMemberConfig;
   }
 
   /**
@@ -571,22 +587,36 @@ public class HazelcastClusterManager implements ClusterManager, LifecycleListene
    */
   public void setConfig(Config config) {
     if (active) throw new IllegalStateException("The Hazelcast mode cannot be changed after joining");
-    if (mode == null) mode = new MemberMode();
-    mode.configureMember(config);
-    explicitMode = true;
+    synchronized (lifecycleLock) {
+      if (active) throw new IllegalStateException("The Hazelcast mode cannot be changed after joining");
+      Objects.requireNonNull(config, "The Hazelcast member config cannot be null.");
+      if (!explicitMode) mode = new MemberMode(config);
+      else mode.configureMember(config);
+      explicitMode = true;
+    }
   }
 
   /** Configure this manager to connect as a Hazelcast client. */
   public void setClientConfig(ClientConfig config) {
     if (active) throw new IllegalStateException("The Hazelcast mode cannot be changed after joining");
-    if (explicitMode) throw new IllegalStateException("A Hazelcast mode was already configured; inject one mode with its configuration");
-    this.mode = new ClientMode(Objects.requireNonNull(config, "The Hazelcast client config cannot be null."));
-    explicitMode = true;
+    synchronized (lifecycleLock) {
+      if (active) throw new IllegalStateException("The Hazelcast mode cannot be changed after joining");
+      Objects.requireNonNull(config, "The Hazelcast client config cannot be null.");
+      if (!explicitMode) mode = new ClientMode(config);
+      else mode.configureClient(config);
+      explicitMode = true;
+    }
   }
 
-  /** @return the Hazelcast client config, or {@code null} when member mode is used */
+  /**
+   * Get client configuration without selecting or validating a mode. XML is loaded lazily, including before join.
+   * @return the client config, or {@code null} when member mode is selected
+   */
   public ClientConfig getClientConfig() {
-    return mode().clientConfig();
+    if (mode != null) return mode.clientConfig();
+    if (!"client".equals(System.getProperty("vertx.hazelcast.mode"))) return null;
+    if (pendingClientConfig == null) pendingClientConfig = loadClientConfig();
+    return pendingClientConfig;
   }
 
   String nodeIdValue() { return nodeId; }

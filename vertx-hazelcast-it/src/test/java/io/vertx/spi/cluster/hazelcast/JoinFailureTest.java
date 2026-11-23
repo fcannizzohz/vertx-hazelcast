@@ -52,7 +52,12 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Stream;
 
-import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * @author <a href="https://smartrics.it">Fabrizio Cannizzo</a>
@@ -75,7 +80,6 @@ public class JoinFailureTest {
   private Vertx vertx;
   private HazelcastInstance backend;
   private HazelcastClusterManager manager;
-  private FailingMode mode;
   private Stage stage;
   private boolean failCleanup;
   private final String clusterName = "join-failure-" + UUID.randomUUID();
@@ -102,7 +106,7 @@ public class JoinFailureTest {
 
   @ParameterizedTest(name = "{0}: {1}")
   @MethodSource("failures")
-  public void failedJoinRollsBackAndTheSameManagerCanRetry(Kind kind, Stage failureStage) throws Exception {
+  void failedJoinRollsBackAndTheSameManagerCanRetry(Kind kind, Stage failureStage) throws Exception {
     initialize(kind, failureStage);
     ExecutionException failure = assertThrows(ExecutionException.class, () -> await(join()));
     assertSame(expected, failure.getCause());
@@ -162,7 +166,7 @@ public class JoinFailureTest {
         return wrap(instance);
       });
     }
-    mode = new FailingMode(delegate);
+    FailingMode mode = new FailingMode(delegate);
     manager = new HazelcastClusterManager(mode);
     manager.init(vertx);
     manager.registrationListener(new RegistrationListener() { });
@@ -170,7 +174,9 @@ public class JoinFailureTest {
       public void nodeAdded(String id) { }
       public void nodeLeft(String id) { }
     });
-    setField("objectProvider", new HazelcastObjectProviderImpl() {
+    Field providerField = HazelcastClusterManager.class.getDeclaredField("objectProvider");
+    providerField.setAccessible(true);
+    providerField.set(manager, new HazelcastObjectProviderImpl() {
       @Override
       public void onJoin(VertxInternal vertex, ConversionUtils conversion, HazelcastInstance instance, ExecutorService releaseExecutor) {
         super.onJoin(vertex, conversion, instance, releaseExecutor);
@@ -226,12 +232,6 @@ public class JoinFailureTest {
     Field field = HazelcastClusterManager.class.getDeclaredField(name);
     field.setAccessible(true);
     return field.get(manager);
-  }
-
-  private void setField(String name, Object value) throws Exception {
-    Field field = HazelcastClusterManager.class.getDeclaredField(name);
-    field.setAccessible(true);
-    field.set(manager, value);
   }
 
   private void failAt(Stage candidate) {
@@ -291,7 +291,7 @@ public class JoinFailureTest {
         assertTrue(started.await(5, TimeUnit.SECONDS));
       } catch (Exception failure) { throw new AssertionError(failure); }
       failAt(Stage.START_BEFORE_INSTANCE);
-      HazelcastInstance instance = delegate.start(owner);
+      HazelcastInstance instance = delegate.startValidated(owner);
       failAt(Stage.START_AFTER_INSTANCE);
       return instance;
     }

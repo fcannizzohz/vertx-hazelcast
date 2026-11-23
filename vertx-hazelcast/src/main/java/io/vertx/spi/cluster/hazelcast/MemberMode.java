@@ -20,6 +20,8 @@ import io.vertx.core.internal.logging.LoggerFactory;
 import java.util.List;
 import java.util.UUID;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.LockSupport;
 
 /**
  * Hazelcast embedded-member mode.
@@ -71,6 +73,7 @@ public final class MemberMode implements HazelcastMode, com.hazelcast.cluster.In
 
   @Override
   public void configureMember(Config config) {
+    java.util.Objects.requireNonNull(config, "The Hazelcast member config cannot be null.");
     if (provided != null && config != this.config) {
       throw new IllegalStateException("Cannot configure an externally supplied Hazelcast member");
     }
@@ -86,6 +89,11 @@ public final class MemberMode implements HazelcastMode, com.hazelcast.cluster.In
   @Override
   public HazelcastInstance start(HazelcastClusterManager manager) {
     validateConfiguration();
+    return startValidated(manager);
+  }
+
+  @Override
+  public HazelcastInstance startValidated(HazelcastClusterManager manager) {
     instance = null;
     if (provided != null) {
       nodeId = provided.getCluster().getLocalMember().getAttribute(HazelcastClusterManager.NODE_ID_ATTRIBUTE);
@@ -181,11 +189,9 @@ public final class MemberMode implements HazelcastMode, com.hazelcast.cluster.In
           log.debug("Rejected execution of the shutdown operation, retrying");
         }
         if (lifecycle.isRunning()) {
-          try {
-            Thread.sleep(1);
-          } catch (InterruptedException e) {
-            interrupted = true;
-          }
+          // Back off between rejected attempts without interrupting shutdown or spinning on an interrupt flag.
+          LockSupport.parkNanos(this, TimeUnit.MILLISECONDS.toNanos(1));
+          if (Thread.interrupted()) interrupted = true;
         }
       }
     } finally {

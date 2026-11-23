@@ -13,11 +13,11 @@ import com.hazelcast.config.Config;
 import com.hazelcast.config.JoinConfig;
 import com.hazelcast.core.Hazelcast;
 import com.hazelcast.core.HazelcastInstance;
-import io.vertx.core.Vertx;
 import io.vertx.core.Promise;
+import io.vertx.core.Vertx;
+import io.vertx.core.VertxOptions;
 import io.vertx.ext.healthchecks.Status;
 import io.vertx.spi.cluster.hazelcast.ClusterHealthCheck;
-import io.vertx.core.VertxOptions;
 import io.vertx.spi.cluster.hazelcast.HazelcastClusterManager;
 import org.junit.jupiter.api.Test;
 
@@ -27,6 +27,7 @@ import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -138,12 +139,17 @@ public class ClientModeIT {
           + "<join><multicast enabled=\"false\"/><auto-detection enabled=\"false\"/></join></network></hazelcast>");
       // No mode selector is required for the backwards-compatible member default.
       System.setProperty(properties[1], memberXml.toString());
-      server = Vertx.builder().buildClustered()
+      HazelcastClusterManager serverManager = new HazelcastClusterManager();
+      Config memberPreview = serverManager.getConfig();
+      memberPreview.getMemberAttributeConfig().setAttribute("preview", "retained");
+      server = Vertx.builder().withClusterManager(serverManager).buildClustered()
         .toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);
-      HazelcastClusterManager serverManager = (HazelcastClusterManager)
-        ((io.vertx.core.internal.VertxInternal) server).clusterManager();
+      assertSame(memberPreview, serverManager.getConfig());
+      assertEquals("retained", serverManager.getHazelcastInstance().getCluster().getLocalMember().getAttribute("preview"));
       var address = serverManager.getHazelcastInstance().getCluster().getLocalMember().getAddress();
       System.clearProperty(properties[1]);
+      HazelcastClusterManager clientManager = new HazelcastClusterManager();
+      clientManager.getConfig(); // Inspecting the default member configuration must not lock in member mode.
       System.setProperty(properties[0], "client");
       var clientXml = directory.resolve("client.xml");
       java.nio.file.Files.writeString(clientXml,
@@ -151,10 +157,12 @@ public class ClientModeIT {
           + "</cluster-name><network><cluster-members><address>" + address.getHost() + ":" + address.getPort()
           + "</address></cluster-members></network></hazelcast-client>");
       System.setProperty(properties[2], clientXml.toString());
-      client = Vertx.builder().buildClustered()
+      ClientConfig clientPreview = clientManager.getClientConfig();
+      clientPreview.setInstanceName("preview-" + UUID.randomUUID());
+      client = Vertx.builder().withClusterManager(clientManager).buildClustered()
         .toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);
-      HazelcastClusterManager clientManager = (HazelcastClusterManager)
-        ((io.vertx.core.internal.VertxInternal) client).clusterManager();
+      assertSame(clientPreview, clientManager.getClientConfig());
+      assertEquals(clientPreview.getInstanceName(), clientManager.getHazelcastInstance().getName());
       assertEquals(cluster, clientManager.getClientConfig().getClusterName());
       assertEquals(serverManager.getNodes(), clientManager.getNodes());
       assertEquals(2, clientManager.getNodes().size());

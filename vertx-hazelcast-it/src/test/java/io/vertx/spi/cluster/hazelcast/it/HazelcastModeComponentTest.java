@@ -38,6 +38,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
@@ -83,6 +84,51 @@ public class HazelcastModeComponentTest {
     config.getNetworkConfig().addAddress(address.getHost() + ":" + address.getPort());
     config.getConnectionStrategyConfig().getConnectionRetryConfig().setClusterConnectTimeoutMillis(3000);
     return config;
+  }
+
+  @Test
+  public void managerJoinAndDirectStartValidateOncePerAttempt() throws Exception {
+    HazelcastInstance member = factory.newHazelcastInstance(memberConfig());
+    AtomicInteger validations = new AtomicInteger();
+    ClientConfig config = new ClientConfig() {
+      @Override
+      public String getProperty(String name) {
+        if (ClientMode.LEASE_TTL_SECONDS.equals(name)) validations.incrementAndGet();
+        return super.getProperty(name);
+      }
+    };
+    config.setClusterName(member.getConfig().getClusterName());
+    var address = member.getCluster().getLocalMember().getAddress();
+    config.getNetworkConfig().addAddress(address.getHost() + ":" + address.getPort());
+    ClientMode mode = new ClientMode(config, factory::newHazelcastClient);
+    HazelcastClusterManager manager = new HazelcastClusterManager(mode);
+    Vertx vertx = Vertx.vertx();
+    manager.init(vertx);
+    manager.registrationListener(new RegistrationListener() { });
+    try {
+      for (int attempt = 1; attempt <= 2; attempt++) {
+        Promise<Void> joined = Promise.promise();
+        manager.join(joined);
+        joined.future().toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
+        assertEquals(attempt, validations.get(), "Each join attempt must validate exactly once");
+        String error = assertThrows(IllegalStateException.class, () -> manager.setConfig(new Config())).getMessage();
+        assertEquals(error, assertThrows(IllegalStateException.class, () -> manager.setClientConfig(new ClientConfig())).getMessage());
+        Promise<Void> left = Promise.promise();
+        manager.leave(left);
+        left.future().toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
+      }
+      mode.start(manager);
+      assertEquals(3, validations.get(), "Starting a mode directly must still validate once");
+    } finally {
+      try {
+        Promise<Void> left = Promise.promise();
+        manager.leave(left);
+        left.future().toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
+      } finally {
+        try { mode.stop(); }
+        finally { vertx.close().toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS); }
+      }
+    }
   }
 
   @Test
@@ -166,6 +212,49 @@ public class HazelcastModeComponentTest {
       assertEquals(3, shutdownAttempts.get(), "Stopping an already stopped member must be harmless");
     } finally {
       vertx.close().toCompletionStage().toCompletableFuture().get(10, TimeUnit.SECONDS);
+    }
+  }
+
+  @Test
+  public void shutdownRetryRestoresTheCallersInterruptFlag() throws Exception {
+    AtomicBoolean running = new AtomicBoolean(true);
+    AtomicInteger attempts = new AtomicInteger();
+    LifecycleService lifecycle = (LifecycleService) Proxy.newProxyInstance(LifecycleService.class.getClassLoader(),
+      new Class<?>[] {LifecycleService.class}, (proxy, method, args) -> {
+        if (method.getName().equals("isRunning")) return running.get();
+        if (method.getName().equals("shutdown")) {
+          if (attempts.incrementAndGet() == 1) throw new RejectedExecutionException("Transient shutdown rejection");
+          running.set(false);
+          return null;
+        }
+        throw new AssertionError("Unexpected lifecycle call: " + method.getName());
+      });
+    Config config = memberConfig();
+    HazelcastInstance member = (HazelcastInstance) Proxy.newProxyInstance(HazelcastInstance.class.getClassLoader(),
+      new Class<?>[] {HazelcastInstance.class}, (proxy, method, args) -> {
+        if (method.getName().equals("getLifecycleService")) return lifecycle;
+        if (method.getName().equals("getConfig")) return config;
+        throw new AssertionError("Unexpected member call: " + method.getName());
+      });
+    MemberMode mode = new MemberMode(config, ignored -> member);
+    mode.start(new HazelcastClusterManager(mode));
+    CompletableFuture<Boolean> completed = new CompletableFuture<>();
+    Thread caller = new Thread(() -> {
+      Thread.currentThread().interrupt();
+      try {
+        mode.stop();
+        completed.complete(Thread.currentThread().isInterrupted());
+      } catch (Throwable failure) {
+        completed.completeExceptionally(failure);
+      }
+    });
+    caller.start();
+    try {
+      assertTrue(completed.get(5, TimeUnit.SECONDS));
+      assertFalse(running.get());
+      assertEquals(2, attempts.get());
+    } finally {
+      caller.join(5000);
     }
   }
 

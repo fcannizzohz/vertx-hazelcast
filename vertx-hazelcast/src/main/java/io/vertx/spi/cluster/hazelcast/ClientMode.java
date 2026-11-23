@@ -84,7 +84,7 @@ public final class ClientMode implements HazelcastMode {
   public String nodeId() { return nodeId; }
   private final NodeRegistry registry = new NodeRegistry();
 
-  /** Load client XML when the mode starts. */
+  /** Load client XML when configuration is requested or the mode starts. */
   public ClientMode() { instanceFactory = HazelcastClient::newHazelcastClient; }
 
   public ClientMode(ClientConfig config) {
@@ -98,13 +98,19 @@ public final class ClientMode implements HazelcastMode {
   }
 
   public ClientConfig clientConfig() {
+    if (config == null) config = ConfigUtil.loadClientConfig();
     return config;
+  }
+
+  @Override
+  public void configureClient(ClientConfig config) {
+    this.config = Objects.requireNonNull(config, "The Hazelcast client config cannot be null.");
   }
 
   @Override
   public void validateConfiguration() {
     ConfigUtil.validateMode("client", false);
-    if (config == null) config = ConfigUtil.loadClientConfig();
+    clientConfig();
     leaseTtlSeconds = positiveProperty(LEASE_TTL_SECONDS, 60);
     heartbeatIntervalSeconds = positiveProperty(HEARTBEAT_INTERVAL_SECONDS, 10);
     healthCheckTimeoutMillis = positiveProperty(HEALTH_CHECK_TIMEOUT_MILLIS, 1000);
@@ -147,6 +153,11 @@ public final class ClientMode implements HazelcastMode {
   @Override
   public HazelcastInstance start(HazelcastClusterManager manager) {
     validateConfiguration();
+    return startValidated(manager);
+  }
+
+  @Override
+  public HazelcastInstance startValidated(HazelcastClusterManager manager) {
     synchronized (this) {
       if (heartbeatExecutor != null) heartbeatExecutor.shutdownNow();
       if (renewalExecutor != null) renewalExecutor.shutdownNow();

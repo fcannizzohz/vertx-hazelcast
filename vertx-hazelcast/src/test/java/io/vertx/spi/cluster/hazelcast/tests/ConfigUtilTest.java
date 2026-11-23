@@ -26,6 +26,7 @@ import java.util.Map;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertThrows;
@@ -76,9 +77,71 @@ public class ConfigUtilTest {
     assertFalse(template.getNetworkConfig().getAutoDetectionConfig().isEnabled());
     System.setProperty("vertx.hazelcast.mode", "client");
     assertNull(new HazelcastClusterManager().getConfig());
-    assertNull(new HazelcastClusterManager().getClientConfig()); // loaded lazily at join
+    assertNotNull(new HazelcastClusterManager().getClientConfig());
     System.setProperty("vertx.hazelcast.mode", "invalid");
-    assertThrows(IllegalArgumentException.class, () -> new HazelcastClusterManager().getConfig());
+    assertNotNull(new HazelcastClusterManager().getConfig());
+    assertNull(new HazelcastClusterManager().getClientConfig());
+    assertThrows(IllegalArgumentException.class, () -> new MemberMode().validateConfiguration());
+  }
+
+  @Test
+  public void configurationGettersDoNotCommitModeSelection() {
+    HazelcastClusterManager inspectedMember = new HazelcastClusterManager();
+    Config memberPreview = inspectedMember.getConfig();
+    assertSame(memberPreview, inspectedMember.getConfig());
+    assertNull(inspectedMember.getClientConfig());
+    ClientConfig client = new ClientConfig();
+    inspectedMember.setClientConfig(client);
+    assertSame(client, inspectedMember.getClientConfig());
+    assertNull(inspectedMember.getConfig());
+
+    System.setProperty(properties[0], "client");
+    HazelcastClusterManager inspectedClient = new HazelcastClusterManager();
+    ClientConfig clientPreview = inspectedClient.getClientConfig();
+    assertSame(clientPreview, inspectedClient.getClientConfig());
+    assertNull(inspectedClient.getConfig());
+    Config member = new Config();
+    inspectedClient.setConfig(member);
+    assertSame(member, inspectedClient.getConfig());
+    assertNull(inspectedClient.getClientConfig());
+  }
+
+  @Test
+  public void xmlClientConfigurationIsAvailableBeforeJoinAndRetained() throws Exception {
+    Path clientXml = directory.resolve("client-preview.xml");
+    Files.writeString(clientXml, xml(true, "preview-client"));
+    System.setProperty(properties[0], "client");
+    System.setProperty(properties[2], clientXml.toString());
+    HazelcastClusterManager automatic = new HazelcastClusterManager();
+    assertEquals("preview-client", automatic.getClientConfig().getClusterName());
+    ClientConfig preview = automatic.getClientConfig();
+    preview.setInstanceName("customized-before-join");
+    assertSame(preview, automatic.getClientConfig());
+    assertEquals("customized-before-join", automatic.getClientConfig().getInstanceName());
+    HazelcastClusterManager explicit = new HazelcastClusterManager(new ClientMode());
+    assertEquals("preview-client", explicit.getClientConfig().getClusterName());
+    assertSame(explicit.getClientConfig(), explicit.getClientConfig());
+  }
+
+  @Test
+  public void settersAllowSameModeUpdatesAndRejectSwitchesWithTheSameError() {
+    Config member = new Config();
+    ClientConfig client = new ClientConfig();
+    HazelcastClusterManager memberManager = new HazelcastClusterManager();
+    memberManager.setConfig(new Config());
+    memberManager.setConfig(member);
+    assertSame(member, memberManager.getConfig());
+    String memberError = assertThrows(IllegalStateException.class, () -> memberManager.setClientConfig(client)).getMessage();
+    assertSame(member, memberManager.getConfig());
+
+    HazelcastClusterManager clientManager = new HazelcastClusterManager();
+    clientManager.setClientConfig(new ClientConfig());
+    clientManager.setClientConfig(client);
+    assertSame(client, clientManager.getClientConfig());
+    assertEquals(memberError, assertThrows(IllegalStateException.class, () -> clientManager.setConfig(member)).getMessage());
+    assertSame(client, clientManager.getClientConfig());
+    assertThrows(NullPointerException.class, () -> new HazelcastClusterManager().setConfig(null));
+    assertThrows(NullPointerException.class, () -> new HazelcastClusterManager().setClientConfig(null));
   }
 
   @Test
