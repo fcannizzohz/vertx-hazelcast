@@ -367,6 +367,9 @@ maps with one backup and a subscription multimap with one backup and `SET` value
 does not count as an explicit configuration for these internal objects. The cluster must permit dynamic configuration
 updates when these defaults need installing. These objects are created lazily when used. If validation or installation
 fails, client startup fails and its owned client is shut down. The same checks run after an external-cluster restart.
+Each member must answer within 30 seconds overall, or startup fails. A member that leaves while running the
+check is skipped, since the dynamic configuration installed on the surviving members also reaches members that
+join later.
 
 `getNodes()` returns a sorted copy of the local discovery snapshot without making Hazelcast calls, including
 while a client is disconnected. The initial snapshot is read during join; membership and registry events update

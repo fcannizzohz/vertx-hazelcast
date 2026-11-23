@@ -19,6 +19,7 @@ import com.hazelcast.config.MultiMapConfig;
 import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.core.HazelcastInstanceAware;
 import com.hazelcast.core.LifecycleEvent;
+import com.hazelcast.core.MemberLeftException;
 import com.hazelcast.map.EntryProcessor;
 import com.hazelcast.map.ExtendedMapEntry;
 import com.hazelcast.map.IMap;
@@ -57,6 +58,7 @@ public final class ClientMode implements HazelcastMode {
 
   private static final Logger log = LoggerFactory.getLogger(ClientMode.class);
   private static final String CLUSTER_INFO_MAP = "__vertx.clusterInfo";
+  private static final long CONFIGURATION_TIMEOUT_MILLIS = TimeUnit.SECONDS.toMillis(30);
 
   public static final String LEASE_TTL_SECONDS = "vertx.hazelcast.client.lease.ttl.seconds";
   public static final String HEARTBEAT_INTERVAL_SECONDS = "vertx.hazelcast.client.heartbeat.interval.seconds";
@@ -197,18 +199,45 @@ public final class ClientMode implements HazelcastMode {
   }
 
   private void installConfiguration() {
+    installConfiguration(instance, CONFIGURATION_TIMEOUT_MILLIS);
+  }
+
+  /**
+   * Validate and install Vert.x object configuration on every member, waiting at most {@code timeoutMillis} overall.
+   * A member that leaves while running the task is skipped: dynamic configuration installed on any surviving member
+   * reaches the others, and members that join later receive it from the cluster.
+   */
+  static void installConfiguration(HazelcastInstance instance, long timeoutMillis) {
     // Repeat bootstrap after a cluster change: dynamic configuration is also lost on a full restart.
     var tasks = instance.getExecutorService("__vertx.config").submitToAllMembers(new ConfigureVertxObjects());
-    for (var task : tasks.values()) {
+    long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+    int completed = 0;
+    MemberLeftException departed = null;
+    for (var task : tasks.entrySet()) {
       try {
-        task.get();
+        task.getValue().get(Math.max(0, deadline - System.nanoTime()), TimeUnit.NANOSECONDS);
+        completed++;
       } catch (InterruptedException failure) {
         Thread.currentThread().interrupt();
         throw new VertxException("Interrupted while configuring Vert.x objects on Hazelcast members", failure);
+      } catch (TimeoutException failure) {
+        throw new VertxException("Timed out after " + timeoutMillis + " ms configuring Vert.x objects on Hazelcast member "
+          + task.getKey(), failure);
       } catch (ExecutionException failure) {
-        throw new VertxException("Cannot configure Vert.x objects on Hazelcast members", failure.getCause());
+        MemberLeftException left = memberLeft(failure);
+        if (left == null) throw new VertxException("Cannot configure Vert.x objects on Hazelcast members", failure.getCause());
+        log.debug("Hazelcast member " + task.getKey() + " left while configuring Vert.x objects; skipping it");
+        departed = left;
       }
     }
+    if (completed == 0 && departed != null) {
+      throw new VertxException("Cannot configure Vert.x objects: every Hazelcast member left during bootstrap", departed);
+    }
+  }
+
+  private static MemberLeftException memberLeft(ExecutionException failure) {
+    if (failure instanceof MemberLeftException) return (MemberLeftException) failure;
+    return failure.getCause() instanceof MemberLeftException ? (MemberLeftException) failure.getCause() : null;
   }
 
   /** Inspect effective member configuration before installing defaults; clients cannot read member configuration. */
