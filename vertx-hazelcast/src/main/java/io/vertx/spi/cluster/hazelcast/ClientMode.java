@@ -224,8 +224,15 @@ public final class ClientMode implements HazelcastMode {
     public Void call() {
       Config config = hazelcast.getConfig();
       for (String name : List.of("__vertx.haInfo", "__vertx.nodeInfo", CLUSTER_INFO_MAP)) {
-        if (config.findMapConfig(name).getName().equals("default")) {
+        MapConfig effective = config.findMapConfig(name);
+        if (effective.getName().equals("default")) {
           config.addMapConfig(new MapConfig(name).setBackupCount(1));
+        } else if (effective.getTimeToLiveSeconds() > 0 || effective.getMaxIdleSeconds() > 0) {
+          // Map-level expiry would silently drop HA descriptions, the cluster epoch, departure markers and node leases.
+          throw new IllegalArgumentException("Hazelcast map " + name + " must not expire entries; configuration '"
+            + effective.getName() + "' sets time-to-live-seconds=" + effective.getTimeToLiveSeconds()
+            + " and max-idle-seconds=" + effective.getMaxIdleSeconds()
+            + ". Add an exact-name map configuration for " + name + " without expiry.");
         }
       }
       MultiMapConfig subscriptions = config.findMultiMapConfig("__vertx.subs");

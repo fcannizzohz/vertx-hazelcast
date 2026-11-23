@@ -482,6 +482,49 @@ public class HazelcastModeComponentTest {
     }
   }
 
+  enum Expiry { TIME_TO_LIVE, MAX_IDLE }
+
+  @ParameterizedTest
+  @EnumSource(ConfigurationSource.class)
+  void bootstrapRejectsExpiringInternalMapConfiguration(ConfigurationSource source) {
+    for (Expiry expiry : Expiry.values()) {
+      Config config = memberConfig();
+      // A catch-all wildcard with expiry is common on shared caching clusters.
+      MapConfig expiring = new MapConfig(source == ConfigurationSource.WILDCARD ? "*" : "__vertx.clusterInfo");
+      if (expiry == Expiry.TIME_TO_LIVE) expiring.setTimeToLiveSeconds(2);
+      else expiring.setMaxIdleSeconds(2);
+      if (source != ConfigurationSource.DYNAMIC) config.addMapConfig(expiring);
+      HazelcastInstance member = factory.newHazelcastInstance(config);
+      if (source == ConfigurationSource.DYNAMIC) member.getConfig().addMapConfig(expiring);
+      ClientMode mode = new ClientMode(clientConfig(member), factory::newHazelcastClient);
+      Throwable failure = assertThrows(IllegalStateException.class, () -> mode.start(new HazelcastClusterManager(mode)));
+      while (failure.getCause() != null) failure = failure.getCause();
+      assertTrue(failure instanceof IllegalArgumentException, String.valueOf(failure));
+      assertTrue(failure.getMessage().contains("must not expire entries"), failure.getMessage());
+      assertTrue(failure.getMessage().contains("'" + expiring.getName() + "'"), failure.getMessage());
+      member.getLifecycleService().terminate();
+    }
+  }
+
+  @Test
+  void bootstrapOverridesExpiryInheritedFromTheDefaultMapConfiguration() {
+    Config config = memberConfig().addMapConfig(new MapConfig("default").setTimeToLiveSeconds(2).setMaxIdleSeconds(2));
+    HazelcastInstance member = factory.newHazelcastInstance(config);
+    ClientMode mode = new ClientMode(clientConfig(member), factory::newHazelcastClient);
+    try {
+      mode.start(new HazelcastClusterManager(mode));
+      for (String name : java.util.List.of("__vertx.haInfo", "__vertx.nodeInfo", "__vertx.clusterInfo")) {
+        MapConfig actual = member.getConfig().findMapConfig(name);
+        assertEquals(name, actual.getName());
+        assertEquals(0, actual.getTimeToLiveSeconds());
+        assertEquals(0, actual.getMaxIdleSeconds());
+      }
+      assertEquals(2, member.getConfig().findMapConfig("application-map").getTimeToLiveSeconds());
+    } finally {
+      mode.stop();
+    }
+  }
+
   private void customizeInternalObjects(Config config, boolean wildcard) {
     for (String name : wildcard ? java.util.List.of("__vertx.*")
       : java.util.List.of("__vertx.haInfo", "__vertx.nodeInfo", "__vertx.clusterInfo")) {

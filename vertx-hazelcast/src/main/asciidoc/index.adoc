@@ -355,7 +355,12 @@ All participating Vert.x nodes must use this cluster manager version. Before req
 client mode checks effective configuration on every member. Existing exact-name or wildcard configurations for
 `__vertx.haInfo`, `__vertx.nodeInfo`, `__vertx.clusterInfo`, and `__vertx.subs` are preserved, including their backup,
 statistics, and eviction settings. The subscription multimap must use `SET` values; `LIST` values are rejected with
-an error identifying `__vertx.subs`.
+an error identifying `__vertx.subs`. The three internal maps must not expire entries: a matching configuration that
+sets `time-to-live-seconds` or `max-idle-seconds` (for example a catch-all `*` wildcard on a shared cluster) is
+rejected, because expiry would drop HA deployment information, the cluster epoch, departure markers and node leases.
+Add exact-name configurations without expiry for these maps in that case. Eviction settings are preserved, but an
+eviction policy that can remove entries from these maps has the same effect, so size it well above the number of
+Vert.x nodes or leave eviction disabled.
 
 Where no exact-name or wildcard configuration matches, client mode installs the packaged member defaults:
 maps with one backup and a subscription multimap with one backup and `SET` values. A general `default` configuration
