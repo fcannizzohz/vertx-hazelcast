@@ -8,23 +8,25 @@
 
 package io.vertx.spi.cluster.hazelcast;
 
-import com.hazelcast.map.IMap;
 import com.hazelcast.cluster.Member;
 import com.hazelcast.core.EntryEvent;
+import com.hazelcast.map.IMap;
 import com.hazelcast.map.listener.EntryAddedListener;
-import com.hazelcast.map.listener.EntryRemovedListener;
 import com.hazelcast.map.listener.EntryExpiredListener;
 import com.hazelcast.map.listener.EntryMergedListener;
+import com.hazelcast.map.listener.EntryRemovedListener;
 import io.vertx.spi.cluster.hazelcast.impl.HazelcastNodeInfo;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Objects;
-import java.util.UUID;
-import java.util.Set;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.TreeSet;
+import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -38,6 +40,7 @@ final class NodeRegistry {
   private UUID registryListenerId;
   private UUID departureListenerId;
   private IMap<String, String> clusterInfo;
+  private volatile List<String> nodes = Collections.emptyList();
   // Retain member identities so delayed registry/merge events cannot misclassify them as clients.
   private final Set<String> memberNodeIds = ConcurrentHashMap.newKeySet();
   private final Map<String, UUID> currentMembers = new ConcurrentHashMap<>();
@@ -47,12 +50,30 @@ final class NodeRegistry {
     memberNodeIds.clear();
     currentMembers.clear();
     inactiveMembers.clear();
+    nodes = Collections.emptyList();
     clusterInfo = manager.getHazelcastInstance().getMap("__vertx.clusterInfo");
     lifecycleListenerId = manager.getHazelcastInstance().getLifecycleService().addLifecycleListener(manager);
     IMap<String, HazelcastNodeInfo> nodeInfo = manager.nodeInfoMap();
     // One registration preserves Hazelcast's ordering between event types for the same key.
     registryListenerId = nodeInfo.addEntryListener(new RegistryListener(manager), false);
     departureListenerId = clusterInfo.addEntryListener(new DepartureListener(manager), true);
+    // Join runs on a worker. Serialize the initial snapshot with events registered before the scan.
+    CompletableFuture<Void> initialized = new CompletableFuture<>();
+    manager.executeClusterEvent(() -> {
+      try {
+        refreshNodes(manager);
+        initialized.complete(null);
+      } catch (Throwable failure) {
+        initialized.completeExceptionally(failure);
+      }
+    });
+    try {
+      initialized.join();
+    } catch (CompletionException failure) {
+      if (failure.getCause() instanceof RuntimeException) throw (RuntimeException) failure.getCause();
+      if (failure.getCause() instanceof Error) throw (Error) failure.getCause();
+      throw failure;
+    }
   }
 
   private void removed(HazelcastClusterManager manager, String nodeId) {
@@ -61,6 +82,7 @@ final class NodeRegistry {
       // A delayed notification must not remove the subscriptions of an already registered replacement.
       if (manager.isActive() && !memberNodeIds.contains(nodeId) && currentMember(manager, nodeId) == null
         && !manager.nodeInfoMap().containsKey(nodeId)) {
+        removeNode(nodeId);
         manager.handleMembersRemoved(Collections.singleton(nodeId));
       }
     });
@@ -84,9 +106,13 @@ final class NodeRegistry {
             // A supplied member can host a new Vert.x instance without physically rejoining Hazelcast.
             if (!clusterInfo.containsKey(departureKey(member))) {
               inactiveMembers.remove(member.getUuid());
+              addNode(nodeId);
               manager.handleMemberAdded(nodeId);
             }
-          } else if (!memberNodeIds.contains(nodeId)) manager.handleMemberAdded(nodeId);
+          } else if (!memberNodeIds.contains(nodeId)) {
+            addNode(nodeId);
+            manager.handleMemberAdded(nodeId);
+          }
         });
       }
     }
@@ -115,6 +141,7 @@ final class NodeRegistry {
         Member member = currentMember(manager, nodeId);
         if (member != null && key.equals(departureKey(member)) && Objects.equals(clusterInfo.get(key), nodeId)
           && inactiveMembers.add(member.getUuid())) {
+          removeNode(nodeId);
           manager.handleMembersRemoved(Collections.singleton(nodeId));
         }
       });
@@ -133,6 +160,7 @@ final class NodeRegistry {
           if (nodeId != null && !Objects.equals(manager.nodeIdValue(), nodeId) && key.equals(departureKey(member))
             && !clusterInfo.containsKey(key)) {
             inactiveMembers.remove(member.getUuid());
+            addNode(nodeId);
             manager.handleMemberAdded(nodeId);
           }
         }
@@ -152,6 +180,29 @@ final class NodeRegistry {
   }
 
   public List<String> getNodes(HazelcastClusterManager manager) {
+    if (!manager.isActive()) return new ArrayList<>();
+    List<String> snapshot = nodes;
+    String ownId = manager.nodeIdValue();
+    if (ownId == null || snapshot.contains(ownId)) return new ArrayList<>(snapshot);
+    Set<String> result = new TreeSet<>(snapshot);
+    result.add(ownId);
+    return new ArrayList<>(result);
+  }
+
+  // All mutations run on the cluster event executor; readers only copy the published immutable snapshot.
+  private void addNode(String nodeId) {
+    Set<String> updated = new TreeSet<>(nodes);
+    updated.add(nodeId);
+    nodes = Collections.unmodifiableList(new ArrayList<>(updated));
+  }
+
+  private void removeNode(String nodeId) {
+    List<String> updated = new ArrayList<>(nodes);
+    updated.remove(nodeId);
+    nodes = Collections.unmodifiableList(updated);
+  }
+
+  void refreshNodes(HazelcastClusterManager manager) {
     Set<String> members = new TreeSet<>();
     Set<String> departures = clusterInfo.keySet();
     for (Member member : manager.getHazelcastInstance().getCluster().getMembers()) {
@@ -165,7 +216,7 @@ final class NodeRegistry {
     Set<String> nodes = new TreeSet<>(manager.nodeInfoMap().keySet());
     nodes.removeAll(memberNodeIds);
     nodes.addAll(members);
-    return new ArrayList<>(nodes);
+    this.nodes = Collections.unmodifiableList(new ArrayList<>(nodes));
   }
 
   void memberAdded(HazelcastClusterManager manager, Member member) {
@@ -177,8 +228,13 @@ final class NodeRegistry {
       manager.executeClusterEvent(() -> {
         Member current = currentMember(manager, nodeId);
         if (current != null && current.getUuid().equals(member.getUuid())) {
-          if (clusterInfo.containsKey(departureKey(member))) inactiveMembers.add(member.getUuid());
-          else manager.handleMemberAdded(nodeId);
+          if (clusterInfo.containsKey(departureKey(member))) {
+            inactiveMembers.add(member.getUuid());
+            removeNode(nodeId);
+          } else {
+            addNode(nodeId);
+            manager.handleMemberAdded(nodeId);
+          }
         }
       });
     }
@@ -196,6 +252,7 @@ final class NodeRegistry {
     manager.executeClusterEvent(() -> {
       // Check when processing the queued event: a supplied member may have restarted with the same node id.
       if (currentMember(manager, nodeId) != null || !currentMembers.remove(nodeId, member.getUuid())) return;
+      removeNode(nodeId);
       manager.nodeInfoMap().remove(nodeId);
       clusterInfo.remove(departureKey(member));
       // Membership is authoritative even when partition loss already erased the registry entry without an event.

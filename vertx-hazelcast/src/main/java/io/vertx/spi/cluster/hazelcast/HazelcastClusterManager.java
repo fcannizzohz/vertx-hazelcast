@@ -32,11 +32,25 @@ import io.vertx.core.internal.logging.LoggerFactory;
 import io.vertx.core.shareddata.AsyncMap;
 import io.vertx.core.shareddata.Counter;
 import io.vertx.core.shareddata.Lock;
-import io.vertx.core.spi.cluster.*;
-import io.vertx.spi.cluster.hazelcast.impl.*;
+import io.vertx.core.spi.cluster.ClusterManager;
+import io.vertx.core.spi.cluster.NodeInfo;
+import io.vertx.core.spi.cluster.NodeListener;
+import io.vertx.core.spi.cluster.RegistrationInfo;
+import io.vertx.core.spi.cluster.RegistrationListener;
+import io.vertx.spi.cluster.hazelcast.impl.ConversionUtils;
+import io.vertx.spi.cluster.hazelcast.impl.HazelcastNodeInfo;
+import io.vertx.spi.cluster.hazelcast.impl.HazelcastObjectProviderImpl;
+import io.vertx.spi.cluster.hazelcast.impl.SubsMapHelper;
+import io.vertx.spi.cluster.hazelcast.impl.SubsOpSerializer;
 import io.vertx.spi.cluster.hazelcast.spi.HazelcastObjectProvider;
 
-import java.util.*;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.ServiceLoader;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -213,6 +227,7 @@ public class HazelcastClusterManager implements ClusterManager, LifecycleListene
 
   @Override
   public List<String> getNodes() {
+    if (!active) return new ArrayList<>();
     return mode.getNodes(this);
   }
 
@@ -447,6 +462,7 @@ public class HazelcastClusterManager implements ClusterManager, LifecycleListene
       }
     }
 
+    mode.refreshNodes(this);
     subsMapHelper.republishOwnSubs();
     registrationListener.registrationsLost();
     // HAManager keeps its own HA description in memory and restores it on nodeAdded, including for self.
@@ -467,6 +483,7 @@ public class HazelcastClusterManager implements ClusterManager, LifecycleListene
 
   private void handleMerged() {
     try {
+      mode.refreshNodes(this);
       Set<String> nodeIdsCopy;
       synchronized (this) {
         if (!active) {

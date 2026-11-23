@@ -9,9 +9,9 @@
 package io.vertx.spi.cluster.hazelcast;
 
 import com.hazelcast.client.config.ClientConfig;
-import com.hazelcast.client.test.TestHazelcastFactory;
 import com.hazelcast.client.impl.clientside.ClientTestUtil;
 import com.hazelcast.client.impl.spi.impl.listener.ClientListenerServiceImpl;
+import com.hazelcast.client.test.TestHazelcastFactory;
 import com.hazelcast.cluster.Cluster;
 import com.hazelcast.cluster.MembershipEvent;
 import com.hazelcast.cluster.MembershipListener;
@@ -39,11 +39,11 @@ import io.vertx.spi.cluster.hazelcast.impl.HazelcastNodeInfo;
 import io.vertx.spi.cluster.hazelcast.impl.HazelcastRegistrationInfo;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.lang.reflect.Field;
@@ -60,11 +60,16 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
-import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * Registry callbacks use real Hazelcast mock-network objects and a real cluster event executor.
@@ -93,12 +98,52 @@ public class RegistryEventTest {
   public void tearDown() throws Exception {
     capture.releaseRepublish.countDown();
     capture.releasePublication.countDown();
+    capture.releaseDiscovery.countDown();
     try {
       if (manager != null) await(leave());
     } finally {
       try { await(vertx.close()); }
       finally { factory.terminateAll(); }
     }
+  }
+
+  @ParameterizedTest
+  @EnumSource(Mode.class)
+  public void discoveryReadsStayLocalWhileRemoteReconciliationIsBlocked(Mode mode) throws Exception {
+    start(mode);
+    added(registryListener(), "cached-client");
+    flush();
+    List<String> expected = manager.getNodes();
+    assertTrue(expected.contains("cached-client"));
+    capture.blockDiscovery.set(true);
+    manager.stateChanged(new LifecycleEvent(LifecycleEvent.LifecycleState.MERGED));
+    try {
+      assertTrue(capture.discoveryStarted.await(5, TimeUnit.SECONDS));
+      int reads = capture.discoveryReads.get();
+      CompletableFuture<List<String>> local = new CompletableFuture<>();
+      vertx.runOnContext(ignored -> {
+        try { local.complete(manager.getNodes()); }
+        catch (Throwable failure) { local.completeExceptionally(failure); }
+      });
+      assertEquals(expected, local.get(1, TimeUnit.SECONDS));
+      for (int i = 0; i < 100; i++) assertEquals(expected, manager.getNodes());
+      assertEquals(reads, capture.discoveryReads.get(), "Snapshot reads must not issue Hazelcast queries");
+      List<String> callerCopy = manager.getNodes();
+      callerCopy.clear();
+      assertEquals(expected, manager.getNodes(), "A caller must not mutate the shared snapshot");
+    } finally {
+      capture.releaseDiscovery.countDown();
+    }
+    flush();
+  }
+
+  @ParameterizedTest
+  @EnumSource(Mode.class)
+  public void discoveryIncludesSelfBeforePublishingNodeInfo(Mode mode) throws Exception {
+    start(mode, false);
+    assertNull(manager.getNodeInfo());
+    assertFalse(dataMember.getMap("__vertx.nodeInfo").containsKey(manager.getNodeId()));
+    assertEquals(List.of(manager.getNodeId()), manager.getNodes());
   }
 
   @ParameterizedTest
@@ -496,6 +541,10 @@ public class RegistryEventTest {
   }
 
   private void start(Mode mode) throws Exception {
+    start(mode, true);
+  }
+
+  private void start(Mode mode, boolean publish) throws Exception {
     Config config = new Config().setClusterName("registry-events-" + UUID.randomUUID());
     config.setProperty("hazelcast.phone.home.enabled", "false");
     config.setProperty("hazelcast.shutdownhook.enabled", "false");
@@ -524,6 +573,7 @@ public class RegistryEventTest {
     Promise<Void> joined = Promise.promise();
     manager.join(joined);
     await(joined.future());
+    if (!publish) return;
     Promise<Void> published = Promise.promise();
     manager.setNodeInfo(new NodeInfo("127.0.0.1", 1234, null), published);
     await(published.future());
@@ -534,6 +584,13 @@ public class RegistryEventTest {
       new Class<?>[] {HazelcastInstance.class}, (proxy, method, args) -> {
         try {
           Object result = method.invoke(actual, args);
+          if (method.getName().equals("getMap") && "__vertx.clusterInfo".equals(args[0])) {
+            return Proxy.newProxyInstance(IMap.class.getClassLoader(), new Class<?>[] {IMap.class}, (mapProxy, mapMethod, mapArgs) -> {
+              if (mapMethod.getName().equals("keySet")) discoveryRead();
+              try { return mapMethod.invoke(result, mapArgs); }
+              catch (InvocationTargetException failure) { throw failure.getCause(); }
+            });
+          }
           if (method.getName().equals("getCluster")) {
             return Proxy.newProxyInstance(Cluster.class.getClassLoader(), new Class<?>[] {Cluster.class},
               (clusterProxy, clusterMethod, clusterArgs) -> {
@@ -548,6 +605,7 @@ public class RegistryEventTest {
           }
           if (method.getName().equals("getMap") && "__vertx.nodeInfo".equals(args[0])) {
             return Proxy.newProxyInstance(IMap.class.getClassLoader(), new Class<?>[] {IMap.class}, (mapProxy, mapMethod, mapArgs) -> {
+              if (mapMethod.getName().equals("keySet")) discoveryRead();
               if ((mapMethod.getName().equals("put") || mapMethod.getName().equals("executeOnKey"))
                 && capture.blockPublication.compareAndSet(true, false)) {
                 capture.publicationStarted.countDown();
@@ -584,6 +642,14 @@ public class RegistryEventTest {
   private Object registryListener() {
     assertEquals(1, capture.listeners.size(), "All node registry event types must use one Hazelcast registration");
     return capture.listeners.get(0);
+  }
+
+  private void discoveryRead() {
+    capture.discoveryReads.incrementAndGet();
+    if (capture.blockDiscovery.get()) {
+      capture.discoveryStarted.countDown();
+      waitFor(capture.releaseDiscovery);
+    }
   }
 
   @SuppressWarnings("unchecked")
@@ -630,6 +696,10 @@ public class RegistryEventTest {
   }
 
   private static class Capture {
+    final AtomicBoolean blockDiscovery = new AtomicBoolean();
+    final AtomicInteger discoveryReads = new AtomicInteger();
+    final CountDownLatch discoveryStarted = new CountDownLatch(1);
+    final CountDownLatch releaseDiscovery = new CountDownLatch(1);
     HazelcastInstance client;
     final List<Object> listeners = new CopyOnWriteArrayList<>();
     final List<String> addedNodes = new CopyOnWriteArrayList<>();

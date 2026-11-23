@@ -349,6 +349,13 @@ with one backup and `SET` values, matching the packaged member defaults. These o
 The configuration updates must be permitted by the cluster's security settings. If existing configurations conflict
 or an update is rejected, client startup fails and its owned client is shut down.
 
+`getNodes()` returns a sorted copy of the local discovery snapshot without making Hazelcast calls, including
+while a client is disconnected. The initial snapshot is read during join; membership and registry events update
+it on the cluster event executor, which also refreshes it after merges and reconnect recovery. During an outage
+the snapshot represents the last observed membership, rather than a connectivity check; use the readiness check
+for connectivity. The active local node is included before its node-info entry is published, so initial HA
+quorum checks do not depend on a peer-arrival event.
+
 A failed `join()` rolls back allocated executors, listeners, and registrations, and shuts down any Hazelcast
 instance owned by the manager. Externally supplied members remain running. The original startup error is preserved;
 cleanup failures are attached as suppressed exceptions. Calling `leave()` after a failed join is safe, and the

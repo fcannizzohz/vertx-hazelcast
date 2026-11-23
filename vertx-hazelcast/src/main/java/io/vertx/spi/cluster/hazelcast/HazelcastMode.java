@@ -12,6 +12,7 @@ import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.core.LifecycleEvent;
 import io.vertx.core.spi.cluster.NodeInfo;
 import io.vertx.spi.cluster.hazelcast.impl.HazelcastNodeInfo;
+
 import java.util.List;
 
 /**
@@ -30,7 +31,11 @@ public interface HazelcastMode {
 
   void joined(HazelcastClusterManager manager);
 
+  /** Return a local discovery snapshot without blocking or making remote calls. */
   List<String> getNodes(HazelcastClusterManager manager);
+
+  /** Refresh discovery after recovery or merge; called on the cluster event executor and may block. */
+  default void refreshNodes(HazelcastClusterManager manager) { }
 
   void leaving(HazelcastClusterManager manager);
 

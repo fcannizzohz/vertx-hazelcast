@@ -111,9 +111,10 @@ public final class MemberMode implements HazelcastMode, com.hazelcast.cluster.In
   }
 
   @Override
-  public List<String> getNodes(HazelcastClusterManager manager) {
-    return registry.getNodes(manager);
-  }
+  public List<String> getNodes(HazelcastClusterManager manager) { return registry.getNodes(manager); }
+
+  @Override
+  public void refreshNodes(HazelcastClusterManager manager) { registry.refreshNodes(manager); }
 
   @Override
   public void leaving(HazelcastClusterManager manager) {

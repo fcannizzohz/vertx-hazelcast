@@ -14,6 +14,8 @@ import com.hazelcast.config.Config;
 import com.hazelcast.core.Hazelcast;
 import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.map.listener.EntryUpdatedListener;
+import io.vertx.core.AbstractVerticle;
+import io.vertx.core.DeploymentOptions;
 import io.vertx.core.Future;
 import io.vertx.core.Promise;
 import io.vertx.core.Vertx;
@@ -34,11 +36,17 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
-import static org.junit.jupiter.api.Assertions.*;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
  * @author <a href="https://smartrics.it">Fabrizio Cannizzo</a>
@@ -81,6 +89,10 @@ public class ClientClusterIT {
   }
 
   private HazelcastClusterManager startClient(long ttlSeconds, long heartbeatSeconds) throws Exception {
+    return startClient(ttlSeconds, heartbeatSeconds, false);
+  }
+
+  private HazelcastClusterManager startClient(long ttlSeconds, long heartbeatSeconds, boolean haEnabled) throws Exception {
     var address = member.getCluster().getLocalMember().getAddress();
     ClientConfig config = new ClientConfig().setClusterName(member.getConfig().getClusterName());
     config.setInstanceName("vertx-it-" + UUID.randomUUID());
@@ -89,11 +101,19 @@ public class ClientClusterIT {
     config.getNetworkConfig().addAddress(address.getHost() + ":" + address.getPort());
     config.getConnectionStrategyConfig().getConnectionRetryConfig().setClusterConnectTimeoutMillis(5000);
     HazelcastClusterManager manager = new HazelcastClusterManager(new ClientMode(config));
-    VertxOptions options = new VertxOptions();
+    VertxOptions options = new VertxOptions().setHAEnabled(haEnabled).setQuorumSize(1);
     options.getEventBusOptions().setHost("127.0.0.1");
     Vertx node = await(Vertx.builder().with(options).withClusterManager(manager).buildClustered());
     nodes.add(node);
     return manager;
+  }
+
+  @Test
+  public void singleClientReachesHaQuorumAndDeploysWithoutPeerArrival() throws Exception {
+    HazelcastClusterManager manager = startClient(60, 10, true);
+    String deployment = await(nodes.get(0).deployVerticle(new AbstractVerticle() { }, new DeploymentOptions().setHa(true)));
+    assertTrue(nodes.get(0).deploymentIDs().contains(deployment));
+    assertEquals(List.of(manager.getNodeId()), manager.getNodes());
   }
 
   @Test

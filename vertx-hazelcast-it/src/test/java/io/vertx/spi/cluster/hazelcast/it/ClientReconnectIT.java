@@ -43,13 +43,20 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
 import java.util.stream.Collectors;
 
-import static com.hazelcast.core.LifecycleEvent.LifecycleState.*;
-import static org.junit.jupiter.api.Assertions.*;
+import static com.hazelcast.core.LifecycleEvent.LifecycleState.CLIENT_CHANGED_CLUSTER;
+import static com.hazelcast.core.LifecycleEvent.LifecycleState.CLIENT_CONNECTED;
+import static com.hazelcast.core.LifecycleEvent.LifecycleState.CLIENT_DISCONNECTED;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 /**
  * @author <a href="https://smartrics.it">Fabrizio Cannizzo</a>
@@ -108,7 +115,15 @@ public class ClientReconnectIT {
     member.getLifecycleService().terminate();
     eventually(() -> managers.stream().allMatch(manager -> manager.events.contains(CLIENT_DISCONNECTED)));
     assertTimeoutPreemptively(Duration.ofSeconds(2), () -> {
-      for (Vertx node : nodes) {
+      for (int i = 0; i < nodes.size(); i++) {
+        Vertx node = nodes.get(i);
+        TrackingManager manager = managers.get(i);
+        Promise<List<String>> discovery = Promise.promise();
+        node.runOnContext(ignored -> {
+          try { discovery.complete(manager.getNodes()); }
+          catch (Throwable failure) { discovery.fail(failure); }
+        });
+        assertTrue(await(discovery.future()).contains(manager.getNodeId()), "Discovery stays local during disconnection");
         Promise<Status> health = Promise.promise();
         ClusterHealthCheck.createProcedure(node).handle(health);
         assertFalse(await(health.future()).isOk(), "Disconnected clients must promptly report down");

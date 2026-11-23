@@ -10,13 +10,13 @@ package io.vertx.spi.cluster.hazelcast;
 
 import com.hazelcast.client.HazelcastClient;
 import com.hazelcast.client.config.ClientConfig;
-import com.hazelcast.cluster.MembershipEvent;
 import com.hazelcast.cluster.InitialMembershipEvent;
 import com.hazelcast.cluster.InitialMembershipListener;
-import com.hazelcast.core.HazelcastInstance;
-import com.hazelcast.core.LifecycleEvent;
+import com.hazelcast.cluster.MembershipEvent;
 import com.hazelcast.config.MapConfig;
 import com.hazelcast.config.MultiMapConfig;
+import com.hazelcast.core.HazelcastInstance;
+import com.hazelcast.core.LifecycleEvent;
 import com.hazelcast.map.EntryProcessor;
 import com.hazelcast.map.ExtendedMapEntry;
 import com.hazelcast.map.IMap;
@@ -30,6 +30,7 @@ import io.vertx.core.spi.cluster.NodeInfo;
 import io.vertx.spi.cluster.hazelcast.impl.HazelcastNodeInfo;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -373,7 +374,12 @@ public final class ClientMode implements HazelcastMode {
   }
 
   @Override
-  public List<String> getNodes(HazelcastClusterManager manager) { return registry.getNodes(manager); }
+  public List<String> getNodes(HazelcastClusterManager manager) {
+    return leaving || leaseLost.get() ? new ArrayList<>() : registry.getNodes(manager);
+  }
+
+  @Override
+  public void refreshNodes(HazelcastClusterManager manager) { registry.refreshNodes(manager); }
 
   @Override
   public synchronized void leaving(HazelcastClusterManager manager) {
