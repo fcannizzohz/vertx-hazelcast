@@ -51,6 +51,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.ServiceLoader;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -400,6 +402,39 @@ public class HazelcastClusterManager implements ClusterManager, LifecycleListene
         if (active) action.run();
       });
     } catch (RejectedExecutionException ignore) {
+    }
+  }
+
+  /**
+   * Run an action on the cluster event thread and wait for it. Unlike {@link #executeClusterEvent(Runnable)}, an action
+   * that will not run (inactive manager, executor shut down) fails the call instead of being dropped silently.
+   */
+  void runClusterEvent(Runnable action) {
+    CompletableFuture<Void> done = new CompletableFuture<>();
+    ExecutorService executor = eventExecutor;
+    if (!active || executor == null) throw new VertxException("Cluster manager is not active", true);
+    try {
+      executor.execute(() -> {
+        if (!active) {
+          done.completeExceptionally(new VertxException("Cluster manager is not active", true));
+          return;
+        }
+        try {
+          action.run();
+          done.complete(null);
+        } catch (Throwable failure) {
+          done.completeExceptionally(failure);
+        }
+      });
+    } catch (RejectedExecutionException failure) {
+      throw new VertxException("Cluster event executor is shut down", failure);
+    }
+    try {
+      done.join();
+    } catch (CompletionException failure) {
+      if (failure.getCause() instanceof RuntimeException) throw (RuntimeException) failure.getCause();
+      if (failure.getCause() instanceof Error) throw (Error) failure.getCause();
+      throw failure;
     }
   }
 

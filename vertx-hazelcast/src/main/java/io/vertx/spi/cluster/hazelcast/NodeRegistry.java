@@ -25,8 +25,6 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -58,22 +56,7 @@ final class NodeRegistry {
     registryListenerId = nodeInfo.addEntryListener(new RegistryListener(manager), false);
     departureListenerId = clusterInfo.addEntryListener(new DepartureListener(manager), true);
     // Join runs on a worker. Serialize the initial snapshot with events registered before the scan.
-    CompletableFuture<Void> initialized = new CompletableFuture<>();
-    manager.executeClusterEvent(() -> {
-      try {
-        refreshNodes(manager);
-        initialized.complete(null);
-      } catch (Throwable failure) {
-        initialized.completeExceptionally(failure);
-      }
-    });
-    try {
-      initialized.join();
-    } catch (CompletionException failure) {
-      if (failure.getCause() instanceof RuntimeException) throw (RuntimeException) failure.getCause();
-      if (failure.getCause() instanceof Error) throw (Error) failure.getCause();
-      throw failure;
-    }
+    manager.runClusterEvent(() -> refreshNodes(manager));
   }
 
   private void removed(HazelcastClusterManager manager, String nodeId) {
