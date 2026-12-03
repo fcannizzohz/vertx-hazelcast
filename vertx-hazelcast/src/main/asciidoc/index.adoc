@@ -2,11 +2,13 @@
 
 = Hazelcast Cluster Manager
 
-This is a cluster manager implementation for Vert.x that uses https://hazelcast.com[Hazelcast].
+The https://hazelcast.com[Hazelcast] cluster manager provides Vert.x node discovery, event-bus subscription
+tracking, distributed maps, locks and counters. It is the default cluster manager in the Vert.x CLI.
+Vert.x handles event-bus traffic directly over TCP.
 
-It is the default cluster manager used in the Vert.x CLI, but it can be replaced with another implementation as Vert.x cluster managers are pluggable.
+== Getting started
 
-This implementation is packaged inside:
+Add the dependency to your application:
 
 [source,xml,subs="+attributes"]
 ----
@@ -17,43 +19,31 @@ This implementation is packaged inside:
 </dependency>
 ----
 
-In Vert.x a cluster manager is used for various functions including:
-
-* Discovery and group membership of Vert.x nodes in a cluster
-* Maintaining cluster wide topic subscriber lists (so we know which nodes are interested in which event bus addresses)
-* Distributed Map support
-* Distributed Locks
-* Distributed Counters
-
-Cluster managers do *not* handle the event bus inter-node transport, this is done directly by Vert.x with TCP connections.
-
-== Using this cluster manager
-
-If you are using Vert.x from the command line, the jar corresponding to this cluster manager (it will be named `${maven.artifactId}-${maven.version}.jar`
-should be in the `lib` directory of the Vert.x installation.
-
-If you want clustering with this cluster manager in your Vert.x Maven or Gradle project then just add a dependency to
-the artifact: `${maven.groupId}:${maven.artifactId}:${maven.version}` in your project.
-
-If the jar is on your classpath as above then Vert.x will automatically detect this and use it as the cluster manager.
-Please make sure you don't have any other cluster managers on your classpath or Vert.x might
-choose the wrong one.
-
-You can also specify the cluster manager programmatically if you are embedding Vert.x by specifying it on the options
-when you are creating your Vert.x instance, for example:
+For the Vert.x CLI, place `${maven.artifactId}-${maven.version}.jar` in the installation's `lib` directory.
+Vert.x discovers the manager automatically when clustering is enabled. Keep only one cluster manager on the classpath.
+To select it explicitly in code:
 
 [source,$lang]
 ----
 {@link examples.Examples#example1()}
 ----
 
+Choose how Vert.x connects to Hazelcast:
+
+[cols="1,3",options="header"]
+|===
+|Mode |Use when
+|Member (default) |Each Vert.x process should also be a Hazelcast member and contribute data capacity.
+|Client |Vert.x should connect to a separately managed data cluster. Scaling services does not move data partitions,
+but requires an extra network hop and external members. See <<clientmode>>.
+|===
+
 [[configcluster]]
-== Configuring this cluster manager
+== Configuration
 
-=== Selecting member or client mode
+=== Select a mode
 
-The default is an embedded Hazelcast member. For automatic cluster-manager discovery, including CLI use,
-select the mode with `vertx.hazelcast.mode`:
+For automatic discovery, including CLI use, set `vertx.hazelcast.mode` to `member` or `client`:
 
 [source,bash]
 ----
@@ -61,70 +51,52 @@ java -Dvertx.hazelcast.mode=member -jar ... -cluster
 java -Dvertx.hazelcast.mode=client -jar ... -cluster
 ----
 
-The only accepted values are `member` and `client`. A client connects to separately running Hazelcast members;
-it does not start a member or store data partitions. Prepare the external members as described under
-<<clientmode, Connecting as a Hazelcast client>>.
+In code, `HazelcastClusterManager(Config)` selects member mode and `HazelcastClusterManager(ClientConfig)`
+selects client mode. Passing an existing member also selects member mode (see <<existingmember>>).
+If the system property is also set, it must agree with the mode selected in code.
+Client mode never starts a member or stores data partitions.
 
-Applications can also select the mode in code: `new HazelcastClusterManager(config)` and
-`new HazelcastClusterManager(existingInstance)` select member mode, and `new HazelcastClusterManager(clientConfig)`
-selects client mode. A mode selected in code wins; if `vertx.hazelcast.mode` is also set, it must agree with it.
-Mode validation occurs before the manager allocates cluster resources.
-
-=== Configuring with XML
-
-Member and client configurations use separate XML schemas and files:
+=== Load XML configuration
 
 [cols="1,1,1",options="header"]
 |===
 |Source |Member mode |Client mode
-|Explicit location property |`vertx.hazelcast.config` |`vertx.hazelcast.client.config`
+|Location system property |`vertx.hazelcast.config` |`vertx.hazelcast.client.config`
 |Classpath override |`cluster.xml` |`client-cluster.xml`
-|Packaged file |`default-cluster.xml` |`default-client-cluster.xml` (template)
+|Packaged default |`default-cluster.xml` |`default-client-cluster.xml` (template)
 |XML root |`hazelcast` |`hazelcast-client`
-|Java configuration type |`Config` |`ClientConfig`
+|Java type |`Config` |`ClientConfig`
 |===
 
-Configuration precedence within the selected mode is:
+Configuration is selected in this order:
 
-. A programmatically supplied configuration object.
-. The explicit location system property for that mode.
-. The mode's override file at the classpath root.
-. The mode's default packaged in the jar.
+. A supplied configuration object (bypasses XML loading).
+. The selected mode's location property.
+. Its override file at the classpath root.
+. Its packaged default.
 
-The packaged member configuration uses multicast. The packaged client configuration is a template with no
-connection target and automatic detection disabled. Selecting client mode requires explicitly configured member
-addresses or an enabled discovery provider in XML or `ClientConfig`. A cluster name alone is insufficient.
-An otherwise unconfigured `new ClientConfig()` is also rejected, even though Hazelcast enables automatic detection
-by default. Configure a specific discovery provider instead of relying on that default.
-`ConfigUtil.loadClientConfig()` can return the template for customization; attempting to start it without a target
-fails with a configuration error before creating a Hazelcast client.
-
-Both location properties accept a filesystem path or a `classpath:` resource:
+Location properties accept filesystem paths or `classpath:` resources:
 
 [source,bash]
 ----
-# Embedded member with external XML
 java -Dvertx.hazelcast.config=./config/member.xml -jar ... -cluster
-
-# Client with external XML
 java -Dvertx.hazelcast.mode=client -Dvertx.hazelcast.client.config=./config/client.xml -jar ... -cluster
-
-# Client XML packaged as a classpath resource
 java -Dvertx.hazelcast.mode=client -Dvertx.hazelcast.client.config=classpath:config/client.xml -jar ... -cluster
 ----
 
-For automatic classpath overrides, put `cluster.xml` or `client-cluster.xml` at the root of the application jar,
-or add the directory containing the file to the launcher classpath, for example `vertx run MyVerticle -cp conf -cluster`.
-Files for both modes may coexist on the classpath; only the selected mode's override is read.
+For a classpath override, put the file at the application jar root or add its directory to the launcher classpath,
+for example `vertx run MyVerticle -cp conf -cluster`. Both modes' files may coexist; only the selected mode's file is read.
+An invalid explicit file or classpath override fails startup rather than falling back. Explicit-file errors identify the source.
 
-An explicitly selected XML file that is missing, unreadable, malformed, or of the wrong configuration type fails
-startup with its source location in the error. It does not fall back to a different configuration.
-A malformed classpath override also fails instead of falling back to the packaged default.
+The member default uses multicast. The client default has no connection target and disables automatic detection.
+Client mode requires explicit member addresses or an enabled discovery provider; a cluster name or an unconfigured
+`new ClientConfig()` is insufficient. `ConfigUtil.loadClientConfig()` can load the template for customization,
+but starting it without a target fails before a client is created.
 
-CAUTION: The plugin does not use Hazelcast's native `hazelcast.config` or `hazelcast.client.config` properties
-for configuration loading. Use the `vertx.hazelcast.*` properties above.
+CAUTION: This manager loads XML through `vertx.hazelcast.*`, not Hazelcast's native `hazelcast.config` or
+`hazelcast.client.config` properties.
 
-=== Configuring programmatically
+=== Configure in code
 
 Configure an embedded member:
 
@@ -133,100 +105,56 @@ Configure an embedded member:
 {@link examples.Examples#example2()}
 ----
 
-Configure and inject a client:
-
-[source,$lang]
-----
-{@link examples.Examples#clientMode()}
-----
-
-Explicitly select client mode while loading its XML configuration at startup:
-
-[source,$lang]
-----
-{@link examples.Examples#clientModeFromXml()}
-----
-
-You can load XML as a base configuration and customize it before injecting the mode.
-`ConfigUtil.loadConfig()` returns a member `Config`, and `ConfigUtil.loadClientConfig()` returns a `ClientConfig`.
-These loaders follow the XML property, classpath override, and packaged-default lookup described above.
+To customize XML before startup, use `ConfigUtil.loadConfig()` or `ConfigUtil.loadClientConfig()`.
+These follow the XML lookup order above:
 
 [source,$lang]
 ----
 {@link examples.Examples#customizeDefaultConfig()}
 ----
 
-[source,$lang]
-----
-{@link examples.Examples#customizeClientConfig()}
-----
+Prefer constructor injection. Alternatively, `setConfig` selects member mode and `setClientConfig` selects client
+mode. Before joining, setters can replace configuration within that mode; they reject null, mode changes and
+changes while active. An externally supplied member cannot accept replacement configuration.
 
-Supplying a configuration object bypasses XML loading for that mode, including a matching explicit XML property.
-The existing `HazelcastClusterManager(Config)` constructor remains supported. `setConfig` selects member mode;
-`setClientConfig` selects client mode. Before joining, either setter can replace configuration within the selected
-mode; switching an explicitly selected mode is rejected with the same error in either direction. Externally
-supplied members retain their existing configuration. Both setters reject null configuration.
+`getConfig()` and `getClientConfig()` load and cache XML for the selected mode; the other getter returns null.
+They do not select a mode or validate mode properties, and reading them does not prevent later mode selection
+by a setter. Changes to the returned configuration are retained for startup; XML errors fail when it is requested.
+Built-in modes validate configuration once per join attempt, including retries.
 
-`getConfig()` and `getClientConfig()` do not select a mode or validate mode-selection properties. The getter for
-the selected mode loads and caches its XML configuration when needed, including before join; the other returns
-null. Modifications to the returned configuration are retained for startup. Reading a getter on an unconfigured
-manager does not prevent selecting either mode with a setter afterwards. Explicit XML loading errors still fail
-fast when that configuration is requested. The built-in modes validate configuration once per join attempt, including retries.
-Prefer constructor injection to select the mode and its configuration together.
+Startup rejects unknown or conflicting mode selectors, both XML location properties being set, and properties
+for the wrong mode. An externally supplied member rejects all XML location properties. Client mode also rejects
+blank member addresses and the member-only address properties below.
 
-=== Incompatible settings
+=== Discovery and member addresses
 
-The manager rejects these combinations before starting Hazelcast:
+The default member configuration requires multicast. For TCP/IP, cloud or other discovery methods, configure
+Hazelcast XML or Java configuration; see also <<_configuring_for_kubernetes>>.
 
-* Unknown `vertx.hazelcast.mode` values or a selector that contradicts the injected mode.
-* Both member and client XML location properties being set, or the other mode's property being set.
-* Member address properties `hazelcast.local.localAddress` or `hazelcast.local.publicAddress` in client mode.
-  Configure the Vert.x event-bus bind and public addresses separately in client mode.
-* XML location properties with an externally supplied member instance: configure that instance before passing it in.
-* Client mode without member addresses or an enabled discovery provider, including XML that only sets a cluster name.
-* Blank member addresses in client configuration.
-* Applying member configuration to explicitly selected client mode, or client configuration to explicitly selected member mode.
-* Changing configuration while the manager is active.
-
-An externally supplied member also rejects replacement configuration objects. Reapplying its existing configuration
-object has no effect on the already running member.
-
-=== Discovery options
-
-Hazelcast supports several discovery options.
-The default configuration uses multicast, so you must have multicast enabled on your network for this to work.
-
-For full documentation on how to configure discovery differently please consult the Hazelcast documentation.
-
-=== Changing local and public address with system properties
-
-Sometimes, cluster nodes must bind to an address that is not reachable by other members.
-For example, this may happen when nodes are not in the same network area, or on certain clouds with specific firewall configurations.
-
-The bind address and public address (the address advertised to other members) can be set with system properties:
+For members whose bind address differs from the address reachable by peers, set:
 
 [source,bash]
 ----
 -Dhazelcast.local.localAddress=172.16.5.131 -Dhazelcast.local.publicAddress=104.198.78.81
 ----
 
-== Reusing an existing embedded Hazelcast member
+In client mode, configure Vert.x event-bus bind and public addresses separately.
 
-You can pass an already running Hazelcast member `HazelcastInstance` in the same JVM to the cluster manager.
-This constructor expects a member, even though Hazelcast clients also implement `HazelcastInstance`. Supplying a
-client is rejected immediately with `IllegalArgumentException`; use `HazelcastClusterManager(ClientConfig)` to create an owned client instead:
+[[existingmember]]
+== Reuse an existing member
+
+Pass a running member in the same JVM:
 
 [source,$lang]
 ----
 {@link examples.Examples#example3(com.hazelcast.core.HazelcastInstance)}
 ----
 
-In this case, Vert.x is not the cluster owner and so do not shutdown the cluster on close.
-Closing Vert.x still announces its graceful departure while the supplied member remains running. An explicit
-departure marker in `__vertx.clusterInfo`, keyed by the member's Hazelcast UUID, distinguishes this from a lost
-registry entry. Rejoining with that supplied member clears the marker; a restarted member has a fresh UUID.
+Vert.x closes members and clients it creates. A supplied member remains application-owned and keeps running
+when Vert.x closes. Start it before Vert.x, stop it afterwards, and disable its Hazelcast shutdown hook.
+Passing a Hazelcast client instance is rejected with `IllegalArgumentException`; use `ClientConfig` instead.
 
-Notice that the custom Hazelcast instance need to be configured with:
+Configure the supplied member with these settings:
 
 [#_minimal_required_hazelcast_configuration]
 [source,xml]
@@ -254,42 +182,29 @@ Notice that the custom Hazelcast instance need to be configured with:
 </map>
 ----
 
-CAUTION: The `__vertx.nodeId` is used by Vert.x as identifier of the node in the cluster.
-Make sure to configure unique values across members.
+CAUTION: Each member's `__vertx.nodeId` must be unique.
+
+On close, Vert.x announces departure using a marker in `__vertx.clusterInfo`, keyed by the member's Hazelcast UUID.
+Rejoining with the same member clears the marker; a restarted member has a new UUID.
 
 [[clientmode]]
-== Connecting as a Hazelcast client
+== Connect as a Hazelcast client
 
-By default, each Vert.x node starts an embedded Hazelcast member. To connect Vert.x to a separately managed
-Hazelcast cluster instead, configure a `ClientConfig` before creating the Vert.x instance:
+Client mode works with Hazelcast Community Edition. Prepare the external members as described below, then supply a `ClientConfig`:
 
 [source,$lang]
 ----
 {@link examples.Examples#clientMode()}
 ----
 
-The manager owns the Hazelcast instance it creates: an embedded member from `HazelcastClusterManager(config)` or a
-client from `HazelcastClusterManager(clientConfig)`. A member passed to `HazelcastClusterManager(existingInstance)`
-stays owned by the application.
-Closing Vert.x stops owned instances; an externally supplied member stays running.
-
-=== When to choose client mode
-
-Client mode separates the Vert.x service tier from the Hazelcast data tier. Deploying, restarting or scaling services
-does not add or remove data members, so it does not move partitions, and member and service JVMs can be sized and
-operated independently. The cost is an extra network hop and a data cluster that must be provisioned and operated
-separately. Embedded members remain the simpler choice when every service process should also contribute data capacity.
-
-Keep `__vertx.*` objects local to one Hazelcast cluster: do not replicate them between clusters (for example with WAN
-replication). Client mode works with Hazelcast Community Edition.
-
-=== Local development example
-
-For development with an already running member on the same host, save this explicit configuration as `client-dev.xml`:
+For local development with an existing `dev` member at `127.0.0.1:5701`, save this as `client-dev.xml`:
 
 [source,xml]
 ----
-<hazelcast-client xmlns="http://www.hazelcast.com/schema/client-config">
+<hazelcast-client xmlns="http://www.hazelcast.com/schema/client-config"
+                  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                  xsi:schemaLocation="http://www.hazelcast.com/schema/client-config
+                  https://www.hazelcast.com/schema/client-config/hazelcast-client-config-5.6.xsd">
   <cluster-name>dev</cluster-name>
   <network>
     <cluster-members>
@@ -304,140 +219,24 @@ For development with an already running member on the same host, save this expli
 java -Dvertx.hazelcast.mode=client -Dvertx.hazelcast.client.config=client-dev.xml -jar ... -cluster
 ----
 
-This deliberately selects the local `dev` cluster. Supply deployment-specific addresses or discovery configuration
-for a deployed application. The plugin never starts a server when selecting client mode.
+Use deployment-specific addresses or discovery for production. To load client XML explicitly in code:
 
-=== Client startup requirements
-
-* An existing Hazelcast member cluster, with this library on every member (see
-<<_preparing_the_hazelcast_member_classpath>>). All Vert.x nodes must use the same version of this cluster manager.
-* Client-mode Vert.x nodes are tracked in the `__vertx.nodeInfo` map; member-mode Vert.x nodes are still discovered
-through Hazelcast membership events.
-* At startup, and again after an external-cluster restart, the client checks the effective configuration of
-`__vertx.haInfo`, `__vertx.nodeInfo`, `__vertx.clusterInfo` and `__vertx.subs` on every member:
-** Existing exact-name or wildcard configurations are kept, including backup, statistics and eviction settings. A
-general `default` configuration does not count; in that case the packaged defaults (one backup, `SET` values for
-`__vertx.subs`) are installed as dynamic configuration, which the cluster must permit.
-** `__vertx.subs` must use `SET` values.
-** The three maps must not expire entries. A matching configuration with `time-to-live-seconds` or
-`max-idle-seconds`, such as a catch-all `*` wildcard on a shared cluster, is rejected, because expiry would drop HA
-information, node leases and the markers described below. Add exact-name configurations without expiry for them.
-Eviction has the same effect when it triggers, so size it well above the number of Vert.x nodes or disable it.
-** Each member must answer within 30 seconds. A member that leaves during the check is skipped.
-* If startup fails, the manager rolls back and shuts down the client it created; the same manager can retry `join()`.
-
-`getNodes()` returns the local discovery snapshot without calling Hazelcast, so during an outage it shows the last
-observed membership. Use the readiness check (<<_client_readiness>>) for connectivity.
-
-==== Client crash detection
-
-A client process can disappear without running shutdown hooks, for example after `SIGKILL`, Kubernetes `OOMKill`,
-or loss of a node. Clean shutdown alone cannot detect these failures: without a liveness lease, the dead node
-remains in discovery, its event-bus subscriptions remain eligible for routing, and HA receives no departure event.
-
-Client registrations in `__vertx.nodeInfo` therefore have a renewable TTL. The default TTL is 60 seconds and
-clients refresh it every 10 seconds using `setTtl`, which does not recreate a missing or expired entry.
-Renewals run on a dedicated thread, separate from both the Vert.x worker pool and the lease watchdog.
-Application worker-pool saturation therefore does not delay renewals, and a blocked renewal does not stop the watchdog.
-Registration updates, including those triggered by a peer departure, atomically preserve the existing expiry.
-A surviving Vert.x node handles expiration as a departure: it removes the dead node's subscriptions, calls
-`registrationsLost` and `nodeLeft`, and allows Vert.x HA to fail over eligible deployments and clean up their
-`__vertx.haInfo` records. HA still requires a surviving eligible node and its configured quorum. Detection is
-not immediate: allow the lease TTL and Hazelcast's expiration-event delivery delay.
-
-Configure the following properties in the injected `ClientConfig`, client XML `<properties>`, or JVM system properties:
-
-[cols="3,1,3",options="header"]
-|===
-|Property |Default |Meaning
-|`vertx.hazelcast.client.lease.ttl.seconds` |60 |Lifetime of an unrenewed client registration.
-|`vertx.hazelcast.client.heartbeat.interval.seconds` |10 |Renewal interval; must be positive and at most one third of the TTL.
-|===
-
-Choose a TTL that exceeds expected GC pauses and network interruptions. A separate watchdog tracks acknowledged
-renewals even while a Hazelcast call is blocked. If renewal cannot be confirmed before the local safety deadline
-(one heartbeat interval before the TTL), or the entry has expired, the client becomes unhealthy and stops renewal
-and recovery. The default lease-loss action closes Vert.x, including its HTTP servers, but does not exit the JVM.
-It does not republish the expired registration. Restart the node to obtain a new identity.
-
-Applications can replace that action with `HazelcastClusterManager.setClientLeaseLossHandler` before joining.
-For example, close Vert.x and exit with a nonzero status so a process supervisor can restart the application:
-
-[source,java]
+[source,$lang]
 ----
-{@link examples.Examples#clientLeaseLoss(io.vertx.spi.cluster.hazelcast.HazelcastClusterManager)}
+{@link examples.Examples#clientModeFromXml()}
 ----
 
-The handler receives the affected Vert.x instance and runs once per lost lease on the detecting thread, which
-can be the watchdog thread. It must initiate shutdown without blocking and takes responsibility for stopping
-the application's clustered workload. A throwing handler falls back to closing Vert.x. A custom action does
-not extend the safety deadline or allow the expired identity to rejoin; it controls how the application
-responds to fencing.
+=== Prepare external members
 
-Clean shutdown cancels renewal and removes the registration immediately. Member-mode registrations do not use
-this client lease; member departures continue to use Hazelcast membership events. Both member-mode and client-mode
-Vert.x nodes listen for those events, so a crashed member's registration is removed even when only client-mode
-Vert.x nodes survive. Member arrivals and departures remain authoritative when split-brain healing emits only
-merged registry entries or partition loss erases an entry without a removal event. Client discovery handles both
-added and merged registry entries. Members without a Vert.x node attribute are data-only members and do not announce Vert.x departures.
+[#_preparing_the_hazelcast_member_classpath]
+==== Member classpath
 
-==== Reconnecting after an external-cluster restart
+Install the application's version of `vertx-hazelcast` and its runtime dependencies on *every* member, including members added later.
+All Vert.x nodes must use the same cluster-manager version. During upgrades, upgrade members before clients.
+Member-side code supports atomic counters, lease-preserving node updates, configuration checks and subscription cleanup;
+internal maps also use Vert.x serialization classes.
 
-Clients handle both `CLIENT_CONNECTED` and `CLIENT_CHANGED_CLUSTER`. After reconnecting, they reinstall the internal
-map configurations and restore their node registration, locally owned subscriptions, and live HA deployment descriptions.
-Registration caches are invalidated and membership is reconciled. The existing Vert.x instances, node IDs, event-bus
-listeners, and running deployments are retained; applications do not need to restart Vert.x after a short cluster restart.
-
-The `__vertx.clusterInfo` map holds a shared, non-expiring state-generation marker. If the external cluster loses its
-internal state, clients establish a new generation and publish fresh leases. A reconnect to the same generation requires
-the previous lease to remain valid: an expired or removed lease is never resurrected. Lease-renewal responses belonging
-to an earlier connection are ignored. Do not delete this marker independently of the other internal cluster state.
-
-Readiness remains false until recovery completes. Reconnection and recovery must finish before the existing lease safety
-deadline; an outage exceeding that deadline invokes the lease-loss action to preserve fencing. Set the lease TTL to cover the
-outage duration you intend to tolerate, including planned external-cluster maintenance.
-
-This recovers the surviving processes' Vert.x metadata, not application map contents, counters, or lock state. Use Hazelcast
-persistence or application-level recovery if those data must survive a full external-cluster restart. HA descriptions
-belonging to processes that also died cannot be reconstructed from their lost in-memory state.
-Peers that died during the restart do not produce `nodeLeft` callbacks when a new cluster generation is established.
-
-==== Preparing the Hazelcast member classpath
-
-The external members need `vertx-hazelcast` and its runtime dependencies, at the same version as the application,
-on *every* member, including members added later. Map configuration alone is not enough, because some operations
-must run on a member:
-
-[cols="1,3"]
-|===
-|Member-side code |Why it cannot run on the client
-
-|`HazelcastCounter` entry processors
-|Shared counters need atomic read-modify-write on the partition owner. This was already required before client mode.
-
-|`UpdateNodeInfo` entry processor
-|Updates a client's node registration without resetting its lease. `IMap.put` and `IMap.replace` reset the entry's
-time-to-live, so a client-side update would make leases of crashed clients last forever.
-
-|`ConfigureVertxObjects` task, `__vertx.config` executor
-|Validates the effective member configuration of the internal objects and installs missing defaults during client
-bootstrap. A client cannot read member configuration.
-
-|`RemoveSubscriptions` task, `__vertx.subs.cleanup` executor
-|Removes the registrations of departed nodes on a member, so that each observer does not download the complete
-subscription table.
-|===
-
-The internal node and subscription maps also store Vert.x serialization classes. Secured clusters must allow clients
-to submit tasks to the two executors.
-
-Failures are bounded. An observer waits at most 30 seconds for subscription cleanup; if cleanup fails or times out,
-the error is logged with the affected node ids and departure handling (`nodeLeft`, HA failover) continues, leaving the
-departed node's registrations in `__vertx.subs`. Bootstrap waits at most 30 seconds and fails startup on error.
-
-During a rolling upgrade, upgrade `vertx-hazelcast` on every member before upgrading clients.
-
-For a standalone member, save this as `pom.xml` in a separate directory:
+For a standalone member, save this `pom.xml` in a separate directory:
 
 [source,xml,subs="+attributes"]
 ----
@@ -456,7 +255,7 @@ For a standalone member, save this as `pom.xml` in a separate directory:
 </project>
 ----
 
-Copy all runtime dependencies and start the member with that directory on its classpath:
+Copy the runtime jars and start Hazelcast:
 
 [source,bash]
 ----
@@ -464,185 +263,188 @@ mvn dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory=member
 java -Dhazelcast.config=cluster.xml -cp 'member-lib/*' com.hazelcast.core.server.HazelcastMemberStarter
 ----
 
-Here `cluster.xml` is the member configuration, including the maps and multimap described above and the cluster
-name used by the client. The `hazelcast.config` property in this command configures the standalone Hazelcast
-process. For container or service deployments, add the same runtime jars to the member process classpath.
+Here `cluster.xml` configures the standalone member, including the client's cluster name and the internal objects
+in <<_internal_objects_and_permissions>>. The native `hazelcast.config` property applies to this standalone process. For containers or services,
+add the same runtime jars to the member classpath.
 
-=== Client readiness
+[[_internal_objects_and_permissions]]
+==== Internal objects and permissions
 
-The provided cluster health check uses partition safety in member mode. In client mode it performs a remote read
-of this Vert.x node's registry entry to confirm connectivity and registration. This client check does not assert
-partition safety. Disconnected or recovering clients report down immediately. Registry reads time out after
-`vertx.hazelcast.client.healthcheck.timeout.millis` (default `1000`, must be a positive integer) and report down
-if it expires; other remote-operation errors fail the health-check procedure. Set this property in `ClientConfig`,
-client XML `<properties>`, or as a JVM system property. An explicit client configuration property takes precedence
-over the JVM system property.
+Keep `__vertx.*` objects within one Hazelcast cluster; do not replicate them between clusters, including via WAN replication.
+At startup and after an external-cluster restart, the client checks every member's effective configuration:
 
-IMPORTANT: Make sure Hazelcast is started before and shut down after Vert.x.
-Also, the Hazelcast shutdown hook should be disabled (see xml example, or via system property).
+* `__vertx.subs` must use `SET` values.
+* `__vertx.haInfo`, `__vertx.nodeInfo` and `__vertx.clusterInfo` must have no TTL or max-idle expiry.
+  Disable eviction or size these maps well above the number of Vert.x nodes to avoid losing registrations and HA state.
+* Exact-name and wildcard configurations are preserved. If only the general `default` matches, the manager installs
+  packaged defaults dynamically: one backup and `SET` values for subscriptions. The cluster must allow dynamic configuration.
+  If a catch-all wildcard enables expiry, add exact-name configurations without expiry for the three maps.
 
-== Changing timeout for failed nodes
+Secured clusters must allow tasks on the `__vertx.config` and `__vertx.subs.cleanup` executors.
+Each member has 30 seconds to answer configuration checks; departing members are skipped. Failure rolls back startup
+and closes the owned client; the manager can retry `join()`.
+Subscription cleanup also times out after 30 seconds. Failure is logged with the affected node IDs and leaves their
+subscriptions behind, but departure notifications and HA failover continue.
 
-By default, a node will be removed from the cluster if Hazelcast didn't receive a heartbeat for 60 seconds.
-To change this value `hazelcast.max.no.heartbeat.seconds` system property such as in:
+=== Crash detection and leases
+
+Client nodes register in `__vertx.nodeInfo` with renewable leases. This detects failures such as `SIGKILL`, OOM kills
+and lost hosts. A surviving Vert.x node handles expiry by removing subscriptions, notifying `registrationsLost`
+and `nodeLeft`, and allowing HA failover and cleanup. HA still requires an eligible survivor and its configured quorum.
+Allow the lease TTL plus Hazelcast's expiration-event delivery delay for detection.
+
+Set these properties in `ClientConfig`, client XML `<properties>`, or JVM system properties.
+Explicit client configuration takes precedence over JVM properties:
+
+[cols="3,1,3",options="header"]
+|===
+|Property |Default |Meaning
+|`vertx.hazelcast.client.lease.ttl.seconds` |60 |Lifetime of an unrenewed registration; allow for GC pauses and outages.
+|`vertx.hazelcast.client.heartbeat.interval.seconds` |10 |Positive renewal interval, at most one third of the TTL.
+|`vertx.hazelcast.client.healthcheck.timeout.millis` |1000 |Positive timeout for readiness registry reads.
+|===
+
+Renewals use `setTtl`, which cannot recreate expired entries, on a dedicated thread independent of Vert.x workers
+and the lease watchdog. Registration updates preserve expiry. If renewal is not acknowledged by the safety deadline
+(one heartbeat interval before expiry), or the entry expires, the client becomes unhealthy and stops renewal and recovery.
+By default, lease loss closes Vert.x, including HTTP servers, without exiting the JVM. Restart the node for a new identity.
+
+To customize the action, install a handler before joining, for example to exit after closing Vert.x:
+
+[source,$lang]
+----
+{@link examples.Examples#clientLeaseLoss(io.vertx.spi.cluster.hazelcast.HazelcastClusterManager)}
+----
+
+The handler runs once per lost lease on the detecting thread, possibly the watchdog. It must initiate shutdown
+without blocking and is responsible for stopping clustered work. If it throws, the manager closes Vert.x.
+A custom handler does not extend the deadline or permit reuse of the expired identity.
+
+Clean shutdown removes the registration immediately. Member-mode nodes use Hazelcast membership events rather
+than client leases. Both modes observe these events, including during split-brain healing or registry loss;
+data-only members without a Vert.x node attribute do not announce Vert.x departures.
+
+=== Recovery after a cluster restart
+
+On `CLIENT_CONNECTED` or `CLIENT_CHANGED_CLUSTER`, clients recheck internal configuration and restore their
+registration, local subscriptions and live HA descriptions. They invalidate registration caches and reconcile
+membership while retaining Vert.x instances, node IDs, listeners and deployments.
+
+The non-expiring generation marker in `__vertx.clusterInfo` distinguishes lost cluster state from a reconnect to
+existing state. A new generation permits fresh leases; the same generation requires the previous lease to remain
+valid. Expired or removed leases are never resurrected, and renewal replies from earlier connections are ignored.
+Do not delete the marker independently of other internal state.
+
+Readiness stays down until recovery finishes. Recovery must complete before the lease safety deadline or the
+lease-loss action runs. Size the TTL for expected outages, including planned maintenance.
+
+Recovery restores surviving processes' Vert.x metadata. Application maps, counters and locks need Hazelcast
+persistence or application recovery to survive a full restart. Lost HA descriptions from processes that also died
+cannot be reconstructed, and peers lost during a restart do not produce `nodeLeft` callbacks in the new generation.
+
+[#_client_readiness]
+=== Readiness
+
+In client mode, the <<one-by-one,cluster health check>> remotely reads the local node's registration to confirm
+connectivity and membership. It does not check partition safety. Disconnection, recovery or a registry-read timeout
+reports down; other remote errors fail the procedure. `getNodes()` returns the last local discovery snapshot,
+so it cannot establish connectivity during an outage.
+
+== Operations
+
+=== Membership and safe updates
+
+Hazelcast moves data partitions when data members join or leave. Network partitions and recovery can temporarily
+interrupt event-bus delivery and HA. Long GC pauses and simultaneous forced shutdowns can resemble network failures.
+
+* Shut down gracefully whenever possible.
+* Add or remove nodes one at a time, waiting for readiness between changes.
+* In client mode, manage the Hazelcast data tier separately from Vert.x services.
+
+[[one-by-one]]
+==== Health checks
+
+Use link:../../vertx-health-check/$lang/[Vert.x Health Checks] for readiness. Member mode checks partition safety;
+client mode checks registration and connectivity as described in <<_client_readiness>>:
+
+[source,$lang]
+----
+{@link examples.Examples#healthCheck(io.vertx.core.Vertx)}
+----
+
+Expose the check over HTTP with link:../../vertx-web/$lang/[Vert.x Web]:
+
+[source,java]
+----
+import io.vertx.core.Vertx;
+import io.vertx.ext.healthchecks.HealthChecks;
+import io.vertx.ext.web.healthchecks.HealthCheckHandler;
+import io.vertx.ext.web.Router;
+
+public class ReadinessExample {
+  public static Router createRouter(Vertx vertx, HealthChecks checks) {
+    Router router = Router.router(vertx);
+    router.get("/readiness").handler(HealthCheckHandler.createWithHealthChecks(checks));
+    return router;
+  }
+}
+----
+
+=== Lite members
+
+https://docs.hazelcast.com/hazelcast/5.3/maintain-cluster/lite-members[Lite members] participate in the cluster
+without owning partitions, avoiding migrations when Vert.x nodes join or leave. Start external data members first;
+a cluster cannot consist only of lite members. Enable them in XML:
+
+[source,xml]
+----
+<lite-member enabled="true"/>
+----
+
+Or in code:
+
+[source,$lang]
+----
+{@link examples.Examples#liteMemberConfig()}
+----
+
+=== Member failure timeout
+
+The default member heartbeat timeout is 60 seconds. To remove a member after five seconds without a heartbeat, set:
 
 [source,bash]
 ----
 -Dhazelcast.max.no.heartbeat.seconds=5
 ----
 
-Afterwards a node will be removed from the cluster after 5 seconds without a heartbeat.
+See https://docs.hazelcast.com/hazelcast/5.3/system-properties[Hazelcast system properties].
+Client registrations use the lease settings above.
 
-See https://docs.hazelcast.com/hazelcast/5.3/system-properties[Hazelcast system-properties].
-
-== Troubleshooting clustering
-
-If the default multicast configuration is not working here are some common causes:
-
-=== Multicast not enabled on the machine.
-
-It is quite common in particular on OSX machines for multicast to be disabled by default.Please google for
-information on how to enable this.
-
-=== Using wrong network interface
-
-If you have more than one network interface on your machine (and this can also be the case if you are running
-VPN software on your machine), then Hazelcast may be using the wrong one.
-
-To tell Hazelcast to use a specific interface you can provide the IP address of the interface in the `interfaces`
-element of the configuration. Make sure you set the `enabled` attribute to `true`. For example:
-
-[source,xml]
-----
-<interfaces enabled="true">
-  <interface>192.168.1.20</interface>
-</interfaces>
-----
-
-=== Using a VPN
-
-This is a variation of the above case. VPN software often works by creating a virtual network interface which often
-doesn't support multicast. If you have a VPN running and you do not specify the correct interface to use in both the
-hazelcast configuration and to Vert.x then the VPN interface may be chosen instead of the correct interface.
-
-So, if you have a VPN running you may have to configure both the Hazelcast and Vert.x to use the correct interface as
-described in the previous section.
-
-=== When multicast is not available
-
-In some cases you may not be able to use multicast as it might not be available in your environment. In that case
-you should configure another transport, e.g. TCP  to use TCP sockets, or AWS when running on Amazon EC2.
-
-For more information on available Hazelcast transports and how to configure them please consult the Hazelcast
-documentation.
-
-=== Enabling logging
-
-When trouble-shooting clustering issues with Hazelcast it's often useful to get some logging output from Hazelcast
-to see if it's forming a cluster properly. You can do this (when using the default JUL logging) by adding a file
-called `vertx-default-jul-logging.properties` on your classpath. This is a standard java.util.logging (JUL)
-configuration file. Inside it set:
-
-[source,properties]
-----
-com.hazelcast.level=INFO
-----
-
-and also
-
-[source,properties]
-----
-java.util.logging.ConsoleHandler.level=INFO
-java.util.logging.FileHandler.level=INFO
-----
-
-== Hazelcast logging
-
-The logging backend used by Hazelcast is `jdk` by default (understand JUL). If you want to redirect the logging to
-another library, you need to set the `hazelcast.logging.type` system property such as in:
-
-[source,properties]
-----
--Dhazelcast.logging.type=slf4j
-----
-
-See the https://docs.hazelcast.com/hazelcast/5.3/clusters/logging-configuration[hazelcast documentation] for more details.
-
-== Using a different Hazelcast version
-
-You may want to use a different version of Hazelcast. The default version is `${hazelcast.version}`. To do so, you
-need to:
-
-* put the version you want in the application classpath
-* if you are running a fat jar, configure your build manager to use the right version
-
-In this later case, you would need in Maven:
-
-[source,xml,subs="+attributes"]
-----
-<dependency>
-  <groupId>com.hazelcast</groupId>
-  <artifactId>hazelcast</artifactId>
-  <version>ENTER_YOUR_VERSION_HERE</version>
-</dependency>
-<dependency>
-  <groupId>${maven.groupId}</groupId>
-  <artifactId>${maven.artifactId}</artifactId>
-  <version>${maven.version}</version>
-</dependency>
-----
-
-Depending on the version, you may need to exclude some transitive dependencies.
-
-On Gradle, you can achieve the same overloading using:
-
-[source,groovy,subs="+attributes"]
-----
-dependencies {
- compile ("${maven.groupId}:${maven.artifactId}:${maven.version}"){
-   exclude group: 'com.hazelcast', module: 'hazelcast'
- }
- compile "com.hazelcast:hazelcast:ENTER_YOUR_VERSION_HERE"
-}
-----
-
+[[_configuring_for_kubernetes]]
 == Configuring for Kubernetes
 
-The first step is to configure the discovery plugin inside your Hazelcast configuration, by either providing a custom `cluster.xml` file or programmatically, as described in <<configcluster>>.
-
-https://docs.hazelcast.com/hazelcast/5.3/kubernetes/kubernetes-auto-discovery#discovering-members[discovery modes]: _Kubernetes API_ and _DNS Lookup_.
-Please refer to the plugin project page for pros and cons of both modes.
-
-In this document, we will use _DNS Lookup_ discovery.
-The following properties have to be changed / added:
+Configure discovery in `cluster.xml` or Java configuration (see <<configcluster>>).
+Hazelcast supports https://docs.hazelcast.com/hazelcast/5.3/kubernetes/kubernetes-auto-discovery#discovering-members[Kubernetes API and DNS lookup discovery].
+For DNS lookup, use this network configuration:
 
 [source,xml]
 ----
 <hazelcast>
   <network>
     <join>
-      <auto-detection enabled="false"/> <!--1-->
-      <multicast enabled="false"/> <!--2-->
-      <kubernetes enabled="true"> <!--3-->
-        <service-dns>MY-SERVICE-DNS-NAME</service-dns> <!--4-->
+      <auto-detection enabled="false"/>
+      <multicast enabled="false"/>
+      <kubernetes enabled="true">
+        <service-dns>MY-SERVICE-NAME.MY-NAMESPACE.svc.cluster.local</service-dns>
       </kubernetes>
     </join>
   </network>
 </hazelcast>
 ----
-<1> Disable discovery plugin auto-detection
-<2> Disable multicast discovery
-<3> Activate Kubernetes discovery
-<4> Service DNS, usually in the form of `MY-SERVICE-NAME.MY-NAMESPACE.svc.cluster.local` but depends on the Kubernetes distribution
 
-[IMPORTANT]
-====
-The configuration excerpt above only contains network related settings.
-The actual configuration must contain the <<_minimal_required_hazelcast_configuration, minimal required settings>>.
-====
+IMPORTANT: This is only the network configuration. Include the <<_minimal_required_hazelcast_configuration,required member settings>> too.
 
-The `MY-SERVICE-DNS-NAME` value must be a *headless* Kubernetes service name that will be used by Hazelcast to identify all cluster members.
-A headless service can be created with:
+Create a headless service to discover the members:
 
 [source,yaml]
 ----
@@ -661,9 +463,9 @@ spec:
       port: 5701
       protocol: TCP
 ----
-<1> Cluster members selected by label
+<1> Select cluster members by label.
 
-Eventually, attach the `component` label to all deployments that should be part of the cluster:
+Apply the matching label to each member deployment:
 
 [source,yaml]
 ----
@@ -683,135 +485,88 @@ spec:
     spec:
       containers:
         - name: app
-          image: MY-IMAGE:MY-TAG
+          image: example/my-app:1.0
 ----
-
-Further configuration details are available on the https://docs.hazelcast.com/hazelcast/5.3/kubernetes/kubernetes-auto-discovery#discovering-members[Kubernetes Auto Discovery page].
 
 === Rolling updates
 
-During rolling updates, it is recommended to replace pods one by one.
-
-To do so, we must configure Kubernetes to:
-
-* never start more than one new pod at once
-* forbid more than one unavailable pod during the process
+Replace pods one at a time and use the <<one-by-one,cluster health check>> for readiness.
+For a https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#rolling-update-deployment[Kubernetes Deployment], configure:
 
 [source,yaml]
 ----
 spec:
   strategy:
-    type: Rolling
-    rollingParams:
-      updatePeriodSeconds: 10
-      intervalSeconds: 20
-      timeoutSeconds: 600
-      maxUnavailable: 1 <1>
-      maxSurge: 1 <2>
-----
-<1> the maximum number of pods that can be unavailable during the update process
-<2> the maximum number of pods that can be created over the desired number of pods
-
-Also, the pod readiness probe must take the cluster state into account.
-Please refer to the <<one-by-one, cluster administration>> section for details on how to implement a readiness probe with link:../../vertx-health-check/$lang/[Vert.x Health Checks].
-
-== Cluster administration
-
-The Hazelcast cluster manager works by turning Vert.x nodes into members of a Hazelcast cluster.
-As a consequence, Vert.x cluster manager administration should follow the Hazelcast management guidelines.
-
-First, let's take a step back and introduce data partitioning and split-brain syndrome.
-
-=== Data partitioning
-
-Each Vert.x node holds pieces of the clustering data: eventbus subscriptions, async map entries, clustered counters... etc.
-
-When a member joins or leaves the cluster, Hazelcast migrates data partitions.
-In other words, it moves data around to accomodate the new cluster topology.
-This process may take some time, depending on the amount of clustered data and number of nodes.
-
-=== Split-brain syndrome
-
-In a perfect world, there would be no network equipment failures.
-Reality is, though, that sooner or later your cluster will be divided into smaller groups, unable to see each others.
-
-Hazelcast is capable of merging the nodes back into a single cluster.
-But just as with data partition migrations, this process may take some time.
-Before the cluster is fully functional again, some eventbus consumers might not be able to get messages.
-Or high-availability may not be able to redeploy a failing verticle.
-
-[NOTE]
-====
-It is difficult (if possible at all) to make a difference between a network partition and:
-
-- long GC pauses (leading to missed heartbeats checks),
-- many nodes being killed forcefully, at-once, because you are deploying a new version of your application
-====
-
-=== Recommendations
-
-Considering the common clustering issues discussed above, it is recommended to stick to the following good practices.
-
-==== Graceful shutdown
-
-Avoid stopping members forcefully (e.g, `kill -9` a node).
-
-Of course process crashes are inevitable, but a graceful shutdown helps to get the remaining nodes in a stable state faster.
-
-[[one-by-one]]
-==== One node after the other
-
-When rolling a new version of your app, scaling-up or down your cluster, add or remove nodes one after the other.
-
-Stopping nodes one by one prevents the cluster from thinking a network partition occured.
-Adding them one by one allows for clean, incremental data partition migrations.
-
-The cluster safety can be verified with link:../../vertx-health-check/$lang/[Vert.x Health Checks]:
-
-[source,$lang]
-----
-{@link examples.Examples#healthCheck(io.vertx.core.Vertx)}
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 1
 ----
 
-After creation, the health check can be exposed over HTTP with a link:../../vertx-web/$lang/[Vert.x Web] router handler:
+== Troubleshooting
 
-[source,java]
-----
-import io.vertx.core.Vertx;
-import io.vertx.ext.healthchecks.HealthChecks;
-import io.vertx.ext.web.healthchecks.HealthCheckHandler;
-import io.vertx.ext.web.Router;
+=== Discovery and network interfaces
 
-public class ReadinessExample {
-  public static Router createRouter(Vertx vertx, HealthChecks checks) {
-    Router router = Router.router(vertx);
-    router.get("/readiness").handler(HealthCheckHandler.createWithHealthChecks(checks));
-    return router;
-  }
-}
-----
-
-==== Using Lite Members
-
-To minimize the time a Vert.x cluster spends accomodating a new topology, you may use external data nodes and mark Vert.x nodes as https://docs.hazelcast.com/hazelcast/5.3/maintain-cluster/lite-members[_Lite Members_].
-
-_Lite Members_ participate in a Hazelcast cluster like regular members, but they do not own any data partition.
-Therefore, Hazelcast does not need to migrate partitions when such members are added or removed.
-
-IMPORTANT: You must start the external data nodes beforehand as Hazelcast won't create a cluster with _Lite Members_ only.
-
-To start an external node, you can use the Hazelcast distribution start script, or proceed programmatically.
-
-Vert.x nodes can be marked as _Lite Members_ in the XML configuration:
+If members do not discover each other, check that multicast is enabled and supported by the network.
+On machines with multiple interfaces or a VPN, select the correct interface in Hazelcast and configure the Vert.x
+bind address accordingly:
 
 [source,xml]
 ----
-<lite-member enabled="true"/>
+<interfaces enabled="true">
+  <interface>192.168.1.20</interface>
+</interfaces>
 ----
 
-You can also do it programmatically:
+If multicast is unavailable, configure TCP/IP or a discovery provider suitable for your environment.
 
-[source,$lang]
+=== Logging
+
+Hazelcast defaults to Java Util Logging (`jdk`). Add `vertx-default-jul-logging.properties` to the classpath with:
+
+[source,properties]
 ----
-{@link examples.Examples#liteMemberConfig()}
+com.hazelcast.level=INFO
+java.util.logging.ConsoleHandler.level=INFO
+java.util.logging.FileHandler.level=INFO
+----
+
+To use another backend, set the logging type, for example:
+
+[source,bash]
+----
+-Dhazelcast.logging.type=slf4j
+----
+
+See https://docs.hazelcast.com/hazelcast/5.3/clusters/logging-configuration[Hazelcast logging configuration].
+
+== Using a different Hazelcast version
+
+The default version is `${hazelcast.version}`. To override it, select the required version on the application
+classpath, including when building a fat jar. In Maven, declare it directly:
+
+[source,xml,subs="+attributes"]
+----
+<dependency>
+  <groupId>com.hazelcast</groupId>
+  <artifactId>hazelcast</artifactId>
+  <version>ENTER_YOUR_VERSION_HERE</version>
+</dependency>
+<dependency>
+  <groupId>${maven.groupId}</groupId>
+  <artifactId>${maven.artifactId}</artifactId>
+  <version>${maven.version}</version>
+</dependency>
+----
+
+Exclude conflicting transitive dependencies if needed. In Gradle:
+
+[source,groovy,subs="+attributes"]
+----
+dependencies {
+  implementation("${maven.groupId}:${maven.artifactId}:${maven.version}") {
+    exclude group: 'com.hazelcast', module: 'hazelcast'
+  }
+  implementation "com.hazelcast:hazelcast:ENTER_YOUR_VERSION_HERE"
+}
 ----
