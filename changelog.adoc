@@ -1,0 +1,99 @@
+= Changelog
+
+== Why client mode is useful
+
+Client mode separates Vert.x application processes from the Hazelcast members
+that store distributed data. Developers can restart services during development
+and deploy application changes without adding or removing data members or
+triggering partition migrations.
+
+For engineers operating the system, this allows service capacity and data
+capacity to scale independently. Application and member JVMs can have different
+memory and CPU allocations, and service releases can follow a different schedule
+from data-cluster maintenance. Several Vert.x services can use the same separately
+managed Hazelcast cluster.
+
+This is useful when services scale or change frequently while the data tier
+should remain stable. It requires provisioning external members and planning for
+client connectivity, leases and recovery. Embedded member mode remains the
+simpler option when each service process should contribute data capacity.
+
+== Unreleased — Hazelcast client mode
+
+This fork adds Hazelcast client mode to the original implementation at
+`7a1976f` (the branch point from `master`). Embedded member mode remains the
+default.
+
+=== Behavior compared with the original
+
+[cols="1,2,3",options="header"]
+|===
+|Area |Original |This fork
+
+|Topology |Each Vert.x process starts or uses a Hazelcast member. |Also supports clients connected to separately managed members. Clients hold no partitions, so scaling client-mode services does not trigger partition migrations.
+
+|Node discovery |Uses Hazelcast member attributes and membership events. |Combines member discovery with a registry for client nodes, allowing both modes in the same cluster.
+
+|Client crashes |No supported client mode. |Client registrations use renewable leases: a 60-second TTL, renewed every 10 seconds by default. Survivors remove subscriptions and notify Vert.x HA after expiry.
+
+|Lost connectivity |Relies on member failure handling. |A client that cannot maintain its lease stops renewal and recovery and closes Vert.x by default, preventing continued use of an expired identity.
+
+|External-cluster restart |No client recovery path. |Clients restore registrations, subscriptions and live HA metadata after reconnecting, provided recovery finishes within the lease safety deadline.
+
+|Readiness |Checks Hazelcast partition safety. |Retains partition-safety checks for members; clients check connectivity and their registration instead.
+|===
+
+=== Changes affecting existing member-mode applications
+
+* *Stricter configuration:* an explicitly selected missing configuration file
+  fails startup instead of falling back. Invalid configuration and conflicting
+  mode settings are rejected.
+* *Failed-startup cleanup:* partial joins clean up resources and allow another
+  join attempt.
+* *Departure with a reused member:* closing Vert.x announces its departure even
+  when the application-owned Hazelcast member stays running.
+* *Subscription cleanup:* cleanup runs on a member with a 30-second timeout.
+  If it fails, departure notifications and HA handling continue; stale
+  subscriptions may remain.
+* *Configuration API:* getters can lazily load configuration. Setters reject
+  null, changes while active, incompatible mode changes and replacement
+  configuration for an externally supplied member.
+* *Shutdown:* waits for in-flight cluster callbacks to finish before removing
+  registrations, which can make shutdown take longer.
+
+=== Client-mode deployment requirements and limits
+
+* Configure client mode with `HazelcastClusterManager(ClientConfig)` or
+  `vertx.hazelcast.mode=client`. Supply explicit member addresses or an enabled
+  discovery provider; a cluster name alone is insufficient.
+* Install the application's version of `vertx-hazelcast` and its runtime
+  dependencies on every external member, including members added later. Upgrade
+  members before clients.
+* Allow tasks on the `__vertx.config` and `__vertx.subs.cleanup` executors and
+  dynamic configuration when internal object defaults need to be installed.
+* Internal maps must have no configured TTL or max-idle expiry, and the
+  subscription multimap must use `SET` values. Avoid eviction of internal state
+  and replication of `__vertx.*` objects between clusters.
+* Lease loss closes Vert.x without exiting the JVM by default. Applications can
+  install a nonblocking lease-loss handler to customize shutdown. An expired
+  identity cannot rejoin; restart the node for a new identity.
+* HA failover still requires an eligible surviving node and its configured
+  quorum. Crash detection takes the lease TTL plus expiration-event delivery
+  delay.
+* Reconnection restores surviving processes' Vert.x metadata, not application
+  maps, counters or lock state. Those require persistence or application recovery.
+  HA descriptions from processes that also died cannot be reconstructed after
+  cluster state is lost.
+
+=== Retained behavior
+
+* Vert.x transports event-bus messages directly between nodes over TCP.
+* Distributed map, lock and counter APIs retain their existing implementation.
+* Vert.x shuts down Hazelcast instances it creates; application-supplied members
+  remain application-owned.
+
+=== Documentation
+
+* Simplified the guide, consolidated client-mode setup and operations, and
+  corrected example markup. These documentation edits introduce no runtime
+  changes.

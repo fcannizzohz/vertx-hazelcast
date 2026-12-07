@@ -34,8 +34,8 @@ Choose how Vert.x connects to Hazelcast:
 |===
 |Mode |Use when
 |Member (default) |Each Vert.x process should also be a Hazelcast member and contribute data capacity.
-|Client |Vert.x should connect to a separately managed data cluster. Scaling services does not move data partitions,
-but requires an extra network hop and external members. See <<clientmode>>.
+|Client |Vert.x should connect to a separately managed data cluster. Scaling services does not move data partitions.
+Requires external members. See <<clientmode>>.
 |===
 
 [[configcluster]]
@@ -132,7 +132,7 @@ The default member configuration requires multicast. For TCP/IP, cloud or other 
 Hazelcast XML or Java configuration; see also <<_configuring_for_kubernetes>>.
 
 For members whose bind address differs from the address reachable by peers, set:
-
+````
 [source,bash]
 ----
 -Dhazelcast.local.localAddress=172.16.5.131 -Dhazelcast.local.publicAddress=104.198.78.81
@@ -225,6 +225,18 @@ Use deployment-specific addresses or discovery for production. To load client XM
 ----
 {@link examples.Examples#clientModeFromXml()}
 ----
+
+=== Using Near Cache
+
+A client-side https://docs.hazelcast.com/hazelcast/5.6/cluster-performance/near-cache[Near Cache] can serve
+repeated application map reads locally. Configure it for specific application map names in `ClientConfig` or
+client XML, where reads dominate and eventual consistency is acceptable. Cache misses and writes still access
+the cluster; caching consumes client memory and may return stale values while invalidations propagate.
+
+CAUTION: Keep Near Cache configuration scoped to suitable application maps. Avoid wildcards that match internal
+`__vertx.*` objects: cached coordination or registration data can compromise HA, discovery and readiness checks.
+The subscription `MultiMap` does not support Near Cache, and lock operations and atomic counter updates still
+execute remotely.
 
 === Prepare external members
 
