@@ -1,0 +1,368 @@
+= Changelog
+
+== Why client mode is useful
+
+Client mode separates the Vert.x processes that execute business logic from the
+Hazelcast members that manage distributed state, backups and partition ownership.
+Application releases and service autoscaling can change the compute tier without
+changing the data-member topology. For example, replacing ten service processes
+during a release leaves the external data members in place; scaling those data
+members is a separate operation.
+
+This gives developers a stable state service while they restart, debug or deploy
+application code. For operations and engineering management, it creates separate
+capacity plans, maintenance procedures and ownership boundaries: application
+teams manage service releases, while the team operating Hazelcast manages data
+placement, memory capacity, persistence where configured, and cluster health.
+An application deployment no longer needs to double as a data-cluster change.
+
+The separation concerns process lifecycle and capacity. Business logic still
+depends on distributed-state availability and semantics, and this implementation
+requires compatible cluster-manager code on both tiers. It does not make the
+services independent of Hazelcast or provide durability automatically.
+
+=== Operational advantages
+
+* *Independent scaling:* add service replicas for request-processing demand and
+  data members for storage or cluster capacity. This avoids coupling every
+  service replica to an increase in partition-owning members; it can reduce
+  unnecessary provisioning, depending on the workload.
+* *More predictable releases:* restarting or rolling back client-mode services
+  does not remove data members or trigger partition migrations. Data-cluster
+  maintenance can follow its own plan, subject to version compatibility.
+* *Separate resource tuning:* service JVMs can be sized for application work and
+  member JVMs for distributed data. Application allocation pressure and GC pauses
+  occur in different JVMs from the data owners, reducing direct resource coupling.
+* *Clearer operational ownership:* service errors and request latency can be
+  investigated separately from member health, partition movement and data
+  capacity. Teams can define distinct alerts, runbooks and escalation paths.
+* *Stable development infrastructure:* developers can reconnect restarted
+  application processes to existing members without rebuilding the data tier.
+  This is useful for testing service changes against retained distributed state.
+
+=== Operational costs and limits
+
+* *Another tier to operate:* provision, secure, monitor and maintain external
+  members, their network access and their runtime dependencies. Small deployments
+  may be simpler with embedded members.
+* *A shared dependency:* a data-cluster outage or overloaded member can affect all
+  attached services. Separate JVMs reduce direct resource coupling but do not
+  isolate services from a common cluster failure or competing workloads.
+* *Connectivity and recovery budgets:* plan for network interruptions, client
+  readiness and lease deadlines. Longer leases tolerate longer pauses but delay
+  detection of crashed clients; shorter leases can cause more service shutdowns
+  during pauses or outages.
+* *Coordinated compatibility:* members need this library as well as Hazelcast.
+  Upgrade member-side cluster-manager code before clients; independent service
+  deployment does not mean arbitrary version combinations are supported.
+* *Explicit state recovery:* reconnecting a service does not restore application
+  data lost by the external cluster. Persistence, backups and application recovery
+  need their own operational plan.
+
+Choose client mode when service churn and data-capacity requirements differ.
+Embedded member mode remains the default and is useful when each service process
+should contribute data capacity and one combined lifecycle is preferable.
+
+== Unreleased — Hazelcast client mode
+
+This fork adds client mode to the original implementation at `7a1976f`, the branch
+point from `master`. The following sections describe the behavior, design rationale
+and operational tradeoffs of the implementation.
+
+=== Behavior compared with the original
+
+[cols="1,2,3,3",options="header"]
+|===
+|Area |Original |Decision in this fork |Rationale and tradeoff
+
+|Topology
+|Each Vert.x process starts or uses a Hazelcast member.
+|Also support manager-owned clients connected to external members. Keep embedded member mode as the default.
+|Separate service lifecycle from partition ownership while preserving the existing default for applications that want embedded members. External members require separate provisioning.
+
+|Node discovery
+|Discover Vert.x nodes from Hazelcast member attributes and membership events.
+|Combine member discovery with client registrations in `__vertx.nodeInfo`. Publish a local discovery snapshot from serialized cluster events.
+|Hazelcast membership alone cannot identify client-mode Vert.x nodes. A combined registry supports both modes and excludes data-only members. Local `getNodes()` calls avoid remote waits, but return the last observed state during an outage and are not a connectivity test.
+
+|Client crashes
+|No supported client mode; member departures drive failure handling.
+|Give client registrations a renewable lease: a 60-second TTL and 10-second renewal interval by default. Expiry prompts subscription cleanup and Vert.x departure notifications.
+|A killed or unreachable process cannot reliably announce its departure. Expiry makes its registration removable without a shutdown hook. Allow the lease TTL plus expiration-event delivery delay for detection; HA still needs an eligible survivor and quorum.
+
+|Lost connectivity
+|Rely on member failure handling.
+|Stop client renewal and recovery after lease loss; close Vert.x by default. A watchdog checks acknowledged renewals independently of application workers and blocked renewal calls.
+|A process whose registration may already have expired must stop clustered work rather than resume under an identity peers consider departed. The safety deadline is one heartbeat interval before lease expiry. This favors stopping an uncertain participant over continued service availability; it does not fence arbitrary external business systems.
+
+|External-cluster restart
+|No client recovery path.
+|Restore surviving clients' registrations, subscriptions and live HA descriptions after reconnecting, within the lease safety deadline. Use a cluster-generation marker to distinguish retained state from a fresh cluster.
+|Recover metadata without rebuilding Vert.x instances or deployments. A new generation permits fresh registrations; within the same generation, an expired lease cannot be resurrected. Keep readiness down until restoration completes. This preserves identity rules but limits how long an outage can be tolerated.
+
+|Readiness
+|Check Hazelcast partition safety.
+|Keep partition-safety checks in member mode. In client mode, read the node's remote registration, with a configurable timeout defaulting to 1000 milliseconds; disconnected or recovering clients report down.
+|A client has no local partitions to assess. Connectivity plus a valid registration is the relevant service-admission check. It does not assert cluster partition safety; operators must monitor external-member health separately. Other remote-operation errors fail the check procedure.
+|===
+
+==== Lease-preserving updates
+
+Registration updates preserve the existing expiry with a member-side entry
+processor; renewals use `setTtl`, which cannot recreate a missing entry. The renewal
+interval must be positive and at most one third of the TTL. Dedicated renewal and
+watchdog threads keep application worker saturation from delaying these checks.
+
+The decision is to separate updating node metadata from proving the node is alive.
+An ordinary write could reset expiry, allowing another node's departure handling
+to extend a dead client's registration. Replies from earlier client connections
+are ignored so delayed acknowledgements cannot incorrectly extend the current
+connection's safety budget.
+
+==== Lease-loss action
+
+The default action closes Vert.x, including its HTTP servers, without exiting the
+JVM. A custom, nonblocking handler can initiate application shutdown and then ask a
+process supervisor to restart it. A throwing handler falls back to closing Vert.x.
+
+The manager owns its Vert.x participation but cannot assume ownership of the
+entire JVM. Allowing a handler supports different hosting models while retaining
+the expired-identity rule. The handler must stop the application's clustered work;
+it cannot extend the lease or authorize recovery after lease loss. Restart the
+node to obtain a new identity.
+
+==== Recovery boundary
+
+Recovery republishes metadata retained by surviving processes. It cannot
+reconstruct application maps, counters, locks or HA descriptions belonging to
+processes whose in-memory state also disappeared. Peers lost during a restart do
+not produce `nodeLeft` callbacks when a new cluster generation is established.
+
+This boundary follows the information available: a client can restore its own
+live registrations and deployment descriptions, but has no authoritative copy of
+all application state or lost peers' metadata. Full data-cluster restarts therefore
+need persistence or application recovery if that state must survive. Do not delete
+the generation marker independently of the other internal state.
+
+=== Changes affecting existing member-mode applications
+
+==== Configuration fails explicitly
+
+An explicitly selected missing, unreadable or invalid XML file fails startup
+instead of falling back. Conflicting mode selectors and properties for the wrong
+mode are rejected before cluster resources are allocated. A supplied configuration
+object bypasses XML loading for its mode.
+
+This makes deployment intent deterministic: a broken configuration must not
+silently select a different cluster or topology. The compatibility cost is that
+applications relying on the original missing-file fallback must fix or remove the
+explicit location. Native Hazelcast configuration properties do not replace the
+manager's `vertx.hazelcast.*` loading properties.
+
+==== Failed joins release resources
+
+A partial join removes listeners, stops executors and shuts down manager-owned
+Hazelcast instances, allowing another join attempt. Cleanup failures are attached
+to the original failure rather than replacing it.
+
+Startup can fail after allocating threads or connecting to Hazelcast. Rollback
+prevents those partial resources from surviving a failed application start and
+preserves the initiating error for diagnosis. Application-owned members retain
+their ownership and are not shut down by rollback.
+
+==== Reused members announce Vert.x departure
+
+Closing Vert.x records an explicit departure marker while an application-supplied
+member remains running. Rejoining with the same member clears the marker. Markers
+are keyed by Hazelcast member UUID, so a restarted member has a different identity.
+
+The lifetime of a Vert.x node can be shorter than the lifetime of its host member.
+A missing registration alone is ambiguous after registry loss or a merge; an
+explicit marker distinguishes intentional departure from missing metadata without
+requiring the application to stop its member.
+
+==== Subscription cleanup runs on a member
+
+Observers submit cleanup to a member instead of downloading the subscription
+table. Cleanup scans one address at a time, retries if the executing member leaves,
+and uses a 30-second wait budget including retries. A timeout does not guarantee
+that the submitted task has stopped.
+
+This reduces data transfer and observer memory use. Cleanup is idempotent so a
+retry can safely reach another member. Failure is logged with the affected node
+IDs and departure notifications continue: cleanup trouble must not suppress HA
+failover or cache invalidation. The tradeoff is that stale subscriptions can remain
+when cleanup does not complete.
+
+==== Configuration changes respect lifecycle and ownership
+
+Getters lazily load and cache the selected mode's configuration without selecting
+a mode themselves. Before joining, setters can replace configuration within the
+selected mode; they reject null, changes while active, incompatible mode changes
+and replacement configuration for an externally supplied member.
+
+Lazy loading allows customization of XML defaults before startup. Restricting
+changes after mode selection or join avoids pretending that a running Hazelcast
+instance can be reconfigured by replacing a Java configuration object. A supplied
+member must be configured by its owner before it is passed in.
+
+==== Shutdown drains callbacks before removing registrations
+
+Shutdown stops accepting cluster events and waits for in-flight callbacks before
+removing the node's registration and subscriptions. The drain has no fixed overall
+deadline; it logs while waiting.
+
+A late callback could otherwise republish state after departure or race cleanup
+on a member that remains running. Ordering shutdown around the callback drain
+avoids that race, at the cost of potentially longer shutdown. Operators should
+account for this when setting process termination grace periods.
+
+=== Client-mode deployment decisions
+
+==== Explicit target and mode
+
+Select client mode with `HazelcastClusterManager(ClientConfig)` or
+`vertx.hazelcast.mode=client`, and supply member addresses or an enabled discovery
+provider. A cluster name alone, blank addresses or automatic detection alone are
+insufficient. Client mode never starts a member; member-only address properties
+are rejected, and Vert.x event-bus addresses are configured separately.
+
+Requiring a deliberate target avoids treating a template or Hazelcast defaults
+as an intended deployment. Separate member and client XML files and schemas make
+that intent clear. Constructor selection must agree with any mode system property
+so environment settings cannot silently change the application's topology.
+
+==== Member-side library and permissions
+
+Install the application's version of `vertx-hazelcast` and its runtime dependencies
+on every external member, including members added later. Upgrade members before
+clients, and permit tasks on `__vertx.config` and `__vertx.subs.cleanup`.
+
+Counters need atomic updates on partition owners; registration updates must
+preserve expiry; configuration inspection and subscription cleanup also run on
+members. These operations explain the member-side dependency and executor
+permissions. Upgrading members first makes their code available before newer
+clients submit work; it does not promise unrestricted mixed-version operation.
+
+==== Validate internal object configuration
+
+During client startup and recovery, inspect effective configurations on all
+members within a 30-second overall wait budget. Skip members that leave during
+the check; fail if every submitted check reports that its member left. Preserve explicit exact-name or
+wildcard configurations, installing packaged defaults dynamically only when the
+general `default` configuration matches. The cluster must permit those additions.
+
+This checks the configuration where it is applied while respecting operator
+settings. Clients cannot directly inspect member configuration. Failing startup
+on incompatible settings is preferable to discovering missing coordination state
+after the service starts accepting work.
+
+The maps `__vertx.haInfo`, `__vertx.nodeInfo` and `__vertx.clusterInfo` must not have
+configured TTL or max-idle expiry. Their records represent HA metadata, controlled
+client leases and recovery/departure markers. General map expiry would remove
+those records independently of the manager's lifecycle rules. Per-entry client
+leases remain intentional. Disable eviction or provide ample capacity for these
+maps; the validation does not reject eviction settings.
+
+The `__vertx.subs` multimap must use `SET` values so repeated registration publishing
+does not create duplicate subscriptions. Packaged defaults use one backup to
+retain internal objects after a member loss; explicit operator configurations
+remain authoritative subject to the validation above.
+
+==== Keep coordination within one cluster
+
+Do not replicate `__vertx.*` objects between Hazelcast clusters, including through
+WAN replication. Their node identities, subscriptions, leases and generation
+markers describe one Vert.x coordination domain. Copying them to another cluster
+would introduce records for participants that are not members of that domain.
+
+=== Retained behavior and rationale
+
+* *Event-bus transport:* Vert.x still sends messages directly between nodes over
+  TCP. Hazelcast provides discovery and shared state; choosing client mode changes
+  that integration without replacing the event-bus transport. Event-bus network
+  reachability still needs to be configured between services.
+* *Shared-data APIs:* distributed maps, locks and counters keep their existing
+  implementation. Reusing the same operations preserves the application API
+  across modes; it does not add stronger consistency or durability guarantees.
+* *Instance ownership:* Vert.x shuts down members and clients it creates;
+  application-supplied members remain application-owned. This pairs allocation
+  with cleanup and prevents a Vert.x shutdown from stopping a shared member owned
+  by another part of the application. Supplied client instances are rejected;
+  use `ClientConfig` to create a client whose lifecycle the manager controls.
+
+=== TODO: shared-cluster operation and production readiness
+
+These are proposed follow-up changes and validation work, not capabilities added
+by this release. Multiple client-mode Vert.x instances can already use one remote
+Hazelcast cluster as a single coordination domain. Isolated tenants on the same
+physical cluster need additional design: internal `__vertx.*` names are currently
+shared, and application maps, locks and counters can collide when names match.
+
+==== Priority 1: multitenancy and isolation
+
+* [ ] *Reuse one remote cluster across independent microservice groups:* introduce
+  an explicit tenant or coordination-domain identifier. Namespace node discovery,
+  subscriptions, HA records, generation/departure markers, counters, locks and
+  internal executors consistently. Define how application map names are scoped
+  and how services deliberately opt into shared maps or a shared event-bus domain.
+  Preserve the current default namespace for compatibility and document migration
+  of existing deployments.
+* [ ] *Verify tenant boundaries:* run two independent Vert.x groups against the
+  same members using identical event-bus addresses, map names, lock names and
+  counter names. Verify that discovery, messaging, HA failover, lease expiry,
+  cleanup and restart recovery stay within the selected domain. Document which
+  member or network failures still affect all tenants.
+* [ ] *Define security and resource boundaries:* document and test authenticated,
+  encrypted connections and the required object/executor permissions. Decide
+  which boundaries Hazelcast permissions can enforce for the supported edition
+  and deployment, and which require separate clusters. Namespacing alone is not
+  an authorization boundary. Establish capacity budgets and load tests for noisy
+  tenants so shared-member overload is visible.
+
+==== Priority 2: operability and lifecycle
+
+* [ ] *Expose operational metrics and failure reasons:* report lease-renewal age,
+  remaining safety budget, disconnection/recovery duration, readiness failures,
+  registry size and cleanup failures. Add tenant/domain context where available
+  and document actionable alerts so operators can distinguish a cluster outage
+  from service overload or an incompatible member configuration.
+* [ ] *Define a bounded shutdown policy:* decide what happens when a cluster
+  callback does not finish within the process termination grace period. Preserve
+  protection against late registration writes while making the timeout and
+  fallback action observable. Test blocked callbacks and unavailable members;
+  the current callback drain has no fixed overall deadline.
+* [ ] *Reconcile failed subscription cleanup:* consider bounded retries or
+  periodic reconciliation for subscriptions left behind after cleanup failure.
+  Keep retries idempotent, scoped to the coordination domain and safe against
+  delayed events or replacement registrations. Test that reconciliation cannot
+  delete a live replacement's subscriptions or suppress departure handling.
+* [ ] *Document and validate upgrade compatibility:* define supported Vert.x,
+  Hazelcast and cluster-manager version combinations, test allowed rolling
+  upgrades, and describe rollback. Include member-side tasks, serialization and
+  namespace migration; do not infer mixed-version support from member-first
+  upgrade order alone.
+
+==== Priority 3: scale and recovery evidence
+
+* [ ] *Benchmark both modes under realistic load:* measure read/write latency,
+  throughput, member/client memory, connection growth, lease traffic and
+  subscription-cleanup cost as service and tenant counts rise. Include service
+  churn, application worker saturation and competing tenants. Use results to
+  guide sizing rather than assume client mode is always faster or cheaper.
+* [ ] *Extend long-running failure validation:* build on the existing crash,
+  reconnect, registry and HA tests with prolonged network interruptions, GC
+  pauses, repeated member changes and simultaneous service restarts under load.
+  Verify lease fencing, recovery deadlines and tenant isolation throughout.
+* [ ] *Provide deployment and disaster-recovery runbooks:* add worked examples
+  for external members and service readiness, required permissions, member-first
+  upgrades, maintenance windows and full-cluster state loss. Explain how lease
+  settings relate to tolerated outages and process restart policy, and demonstrate
+  application-state recovery separately from Vert.x metadata recovery.
+
+=== Documentation
+
+The guide consolidates setup and client operations, explains where Near Cache is
+appropriate, and corrects example markup. This changelog records the operational
+tradeoffs and design rationale so reviewers can evaluate the behavior and its
+costs. These documentation edits introduce no runtime changes.
