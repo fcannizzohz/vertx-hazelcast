@@ -18,6 +18,7 @@
 package io.vertx.spi.cluster.hazelcast;
 
 import com.hazelcast.client.config.ClientConfig;
+import com.hazelcast.client.config.ClientConnectionStrategyConfig;
 import com.hazelcast.client.test.TestHazelcastFactory;
 import com.hazelcast.config.Config;
 import com.hazelcast.config.EvictionPolicy;
@@ -593,6 +594,57 @@ public class HazelcastModeComponentTest {
         return null;
       });
       assertThrows(IllegalArgumentException.class, () -> mode.start(new HazelcastClusterManager(mode)));
+    }
+  }
+
+
+  @Test
+  public void reconnectModeOffAndAsyncStartFailBeforeCreatingAClient() {
+    ClientConfig off = new ClientConfig();
+    off.getNetworkConfig().addAddress("127.0.0.1:5701");
+    off.getConnectionStrategyConfig().setReconnectMode(ClientConnectionStrategyConfig.ReconnectMode.OFF);
+    ClientConfig async = new ClientConfig();
+    async.getNetworkConfig().addAddress("127.0.0.1:5701");
+    async.getConnectionStrategyConfig().setAsyncStart(true);
+    for (ClientConfig config : new ClientConfig[] {off, async}) {
+      ClientMode mode = new ClientMode(config, unused -> {
+        fail("An unsupported connection strategy must be rejected before creating a client");
+        return null;
+      });
+      assertThrows(IllegalArgumentException.class, () -> mode.start(new HazelcastClusterManager(mode)));
+    }
+    ClientConfig asyncReconnect = new ClientConfig();
+    asyncReconnect.getNetworkConfig().addAddress("127.0.0.1:5701");
+    asyncReconnect.getConnectionStrategyConfig().setReconnectMode(ClientConnectionStrategyConfig.ReconnectMode.ASYNC);
+    new ClientMode(asyncReconnect, unused -> null).validateConfiguration();
+  }
+
+  @Test
+  public void leaseWatchdogChecksSeveralTimesPerHeartbeat() {
+    assertEquals(250, ClientMode.watchdogPeriodMillis(1));
+    assertEquals(500, ClientMode.watchdogPeriodMillis(2));
+    assertEquals(1000, ClientMode.watchdogPeriodMillis(10));
+    assertEquals(1000, ClientMode.watchdogPeriodMillis(3600));
+  }
+
+  @Test
+  public void laterMemberStaticWildcardShadowsBootstrapConfigAndIsDetected() {
+    HazelcastInstance first = factory.newHazelcastInstance(memberConfig());
+    ClientMode mode = new ClientMode(clientConfig(first), factory::newHazelcastClient);
+    HazelcastInstance client = mode.start(new HazelcastClusterManager(mode));
+    try {
+      Config expiring = memberConfig().setClusterName(first.getConfig().getClusterName())
+        .addMapConfig(new MapConfig("*").setTimeToLiveSeconds(5));
+      HazelcastInstance later = factory.newHazelcastInstance(expiring);
+      // Hazelcast resolves static configuration first, so the exact-name dynamic configuration is ignored there.
+      assertEquals(5, later.getConfig().findMapConfig("__vertx.nodeInfo").getTimeToLiveSeconds());
+      assertEquals(0, first.getConfig().findMapConfig("__vertx.nodeInfo").getTimeToLiveSeconds());
+      ClientMode.verifyMemberConfiguration(client, first.getCluster().getLocalMember(), 10_000);
+      VertxException failure = assertThrows(VertxException.class,
+        () -> ClientMode.verifyMemberConfiguration(client, later.getCluster().getLocalMember(), 10_000));
+      assertTrue(failure.getCause() instanceof IllegalArgumentException, String.valueOf(failure.getCause()));
+    } finally {
+      mode.stop();
     }
   }
 

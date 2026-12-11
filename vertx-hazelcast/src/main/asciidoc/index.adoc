@@ -291,6 +291,10 @@ At startup and after an external-cluster restart, the client checks every member
 * Exact-name and wildcard configurations are preserved. If only the general `default` matches, the manager installs
   packaged defaults dynamically: one backup and `SET` values for subscriptions. The cluster must allow dynamic configuration.
   If a catch-all wildcard enables expiry, add exact-name configurations without expiry for the three maps.
+* Put those exact-name configurations in every member's static configuration. Hazelcast resolves static configuration,
+  including wildcards, before dynamic configuration, so the defaults installed at startup do not override a matching
+  static wildcard on a member that joins later. Clients check each member that joins after startup and log an error
+  if its configuration would expire Vert.x records; the node keeps running, so fix the member configuration.
 
 Secured clusters must allow tasks on the `__vertx.config` and `__vertx.subs.cleanup` executors.
 Each member has 30 seconds to answer configuration checks; departing members are skipped. Failure rolls back startup
@@ -316,9 +320,15 @@ Explicit client configuration takes precedence over JVM properties:
 |`vertx.hazelcast.client.healthcheck.timeout.millis` |1000 |Positive timeout for readiness registry reads.
 |===
 
+The client connection strategy must keep `reconnect-mode` at `ON` (the default) or `ASYNC`, and `async-start` at
+`false` (the default). With `reconnect-mode` `OFF` the Hazelcast client shuts down on its first disconnection, and
+with `async-start` the manager could bootstrap before the client is connected; both are rejected at startup.
+
 Renewals use `setTtl`, which cannot recreate expired entries, on a dedicated thread independent of Vert.x workers
 and the lease watchdog. Registration updates preserve expiry. If renewal is not acknowledged by the safety deadline
 (one heartbeat interval before expiry), or the entry expires, the client becomes unhealthy and stops renewal and recovery.
+The watchdog checks the deadline every quarter heartbeat interval, at most once per second, so it acts close to the
+deadline rather than up to an interval late. An unexpected shutdown of the Hazelcast client counts as lease loss at once.
 By default, lease loss closes Vert.x, including HTTP servers, without exiting the JVM. Restart the node for a new identity.
 
 To customize the action, install a handler before joining, for example to exit after closing Vert.x:
