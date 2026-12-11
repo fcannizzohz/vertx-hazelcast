@@ -294,6 +294,87 @@ would introduce records for participants that are not members of that domain.
   by another part of the application. Supplied client instances are rejected;
   use `ClientConfig` to create a client whose lifecycle the manager controls.
 
+=== Architecture of the change
+
+The branch has four parts. They are listed in dependency order, which is also the
+order in which they could be proposed as separate pull requests.
+
+==== 1. Node registry rewrite (affects both modes)
+
+* *Mode abstraction:* `HazelcastClusterManager` delegates lifecycle and discovery to a
+  package-private `HazelcastMode` with two implementations, `MemberMode` (embedded or
+  supplied member) and `ClientMode` (manager-owned client). Mode selection, validation
+  and configuration loading live in `ConfigUtil`.
+* *Registry:* `NodeRegistry` replaces discovery from member attributes and membership
+  events alone. Vert.x nodes are the union of members carrying the `__vertx.nodeId`
+  attribute (minus explicit departure markers in `__vertx.clusterInfo`) and the
+  registrations in `__vertx.nodeInfo`. Entry added, merged, removed and expired events
+  drive `nodeAdded` and `nodeLeft`. `getNodes()` returns a local immutable snapshot and
+  never makes a remote call.
+* *Serialized cluster events:* every registry, membership and lifecycle callback is
+  re-dispatched to one manager-owned event thread (`executeClusterEvent`), preserving the
+  upstream #216 guarantee that Hazelcast event threads never run Vert.x callbacks.
+  `runClusterEvent` waits for an action and fails instead of dropping it when the manager
+  is inactive.
+* *Join, leave and rollback:* a failed join releases listeners, executors and owned
+  instances. Leave stops accepting events, drains in-flight callbacks, then removes the
+  registration and subscriptions.
+* *Subscription cleanup:* `SubsMapHelper.RemoveSubscriptions` runs on a member through
+  the `__vertx.subs.cleanup` executor, with a 30-second budget and retry on member
+  departure. Failure is logged and does not suppress `nodeLeft` or `registrationsLost`.
+
+==== 2. Client mode
+
+* *Bootstrap:* `ClientMode` creates and owns the client, then runs
+  `ConfigureVertxObjects` on every member to validate configuration for the internal
+  maps and install the packaged defaults. Later members are checked when they join. A
+  cluster epoch in `__vertx.clusterInfo` identifies the cluster generation.
+* *Lease:* the node registers in `__vertx.nodeInfo` with a TTL. Renewal uses `setTtl`
+  on a dedicated thread. Metadata updates use the `UpdateNodeInfo` entry processor,
+  which keeps the existing expiry. A separate watchdog fences the node one heartbeat
+  interval before expiry, as does an unexpected client shutdown. Fencing calls the
+  lease-loss handler, which closes Vert.x by default.
+* *Recovery:* lifecycle events feed a connection generation counter. After a
+  reconnection, `recover()` reinstalls configuration, compares epochs, restores or
+  re-creates the registration, republishes subscriptions and HA metadata, and diffs the
+  node set to emit `nodeLeft`/`nodeAdded`. Readiness stays down until it finishes.
+* *Readiness:* `isHealthy()` checks partition safety in member mode. In client mode it
+  reads the node's own registration with a bounded timeout.
+* *Public surface:* the `HazelcastClusterManager(ClientConfig)` constructor,
+  `setClientConfig`/`getClientConfig`/`loadClientConfig`, `setClientLeaseLossHandler`,
+  the `vertx.hazelcast.mode` and `vertx.hazelcast.client.*` properties, and
+  `default-client-cluster.xml`. The mode classes stay package-private.
+
+==== 3. Test infrastructure
+
+* *New module layout:* mode-aware suites live in `vertx-hazelcast-it` under
+  `io.vertx.spi.cluster.hazelcast`. `TestClusterManagers` exposes the package-private
+  modes to tests with an injectable instance factory.
+* *Both modes on the shared suites:* `ClusterModeTestRule` runs the Vert.x core
+  eventbus, HA and shared-data suites and the web session-store suite parameterized as
+  `MEMBER` (Hazelcast test factory) and `CLIENT` (clients against one real backing
+  member, kept alive until Vert.x teardown).
+* *Client-specific tests:* fast component and unit tests (`HazelcastModeComponentTest`,
+  `RegistryEventTest`, `JoinFailureTest`, `SubscriptionCleanupTest`, `ConfigUtilTest`,
+  `ClientBootstrapTest`) use the Hazelcast mock network. ITs cover crashes in a
+  separate JVM (`ClientCrashIT`), reconnection and cluster restart
+  (`ClientReconnectIT`), mixed modes (`ClientModeIT`, `ClientClusterIT`) and cleanup
+  failure (`SubscriptionCleanupFailureIT`).
+* *Build changes:* existing integration tests were renamed from `*Test` to `*IT` and run
+  under failsafe. Surefire uses `reuseForks=false` with per-fork timeouts (120 s unit,
+  1800 s integration). The IT module adds the JUnit 5 BOM, the parameterized and vintage
+  engines, `vertx-health-check` and the Hazelcast test jar.
+
+==== 4. Documentation rewrite
+
+`index.adoc` is restructured around tasks: getting started, configuration (mode
+selection, XML loading, configuration in code, discovery), reusing an existing member,
+connecting as a client (Near Cache, preparing external members, internal objects and
+permissions, leases, recovery, readiness), operations, Kubernetes, troubleshooting and
+Hazelcast versions. The upstream statement that Hazelcast clients are unsupported is
+replaced by the client-mode chapter. Lite members remain documented. `Examples.java`
+gains the client snippets. This changelog records the design rationale.
+
 === TODO: shared-cluster operation and production readiness
 
 These are proposed follow-up changes and validation work, not capabilities added
@@ -301,6 +382,22 @@ by this release. Multiple client-mode Vert.x instances can already use one remot
 Hazelcast cluster as a single coordination domain. Isolated tenants on the same
 physical cluster need additional design: internal `__vertx.*` names are currently
 shared, and application maps, locks and counters can collide when names match.
+
+==== Upstream consistency
+
+* [ ] *Consistency with the other clustering plugins:* compare this design with the
+  Infinispan, Ignite and ZooKeeper cluster managers for client or remote topologies,
+  liveness detection (leases versus sessions or membership), recovery after
+  reconnection, readiness checks, configuration loading and fallback, and lease-loss
+  handling. Align names, defaults and documented behavior where the plugins already
+  agree. Where this plugin deliberately differs, state why in the PR.
+* [ ] *Consistency with Vert.x expected behavior:* check the `ClusterManager` SPI
+  contract in both modes. That covers `nodeAdded`/`nodeLeft` ordering and duplicates,
+  `getNodes()` including the local node, `registrationsLost`, `getNodeInfo` for unknown
+  nodes, idempotent `join`/`leave`, HA quorum and failover, and `ClusterHealthCheck`.
+  Decide whether a cluster manager may close Vert.x on lease loss, or should only
+  report it. Run the vertx-core clustered test suites in both modes and record any
+  intentional deviations.
 
 ==== Priority 1: multitenancy and isolation
 
