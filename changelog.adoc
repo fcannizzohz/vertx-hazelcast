@@ -93,7 +93,7 @@ and operational tradeoffs of the implementation.
 |Lost connectivity
 |Rely on member failure handling.
 |Stop client renewal and recovery after lease loss; close Vert.x by default. A watchdog checks acknowledged renewals independently of application workers and blocked renewal calls.
-|A process whose registration may already have expired must stop clustered work rather than resume under an identity peers consider departed. The safety deadline is one heartbeat interval before lease expiry. This favors stopping an uncertain participant over continued service availability; it does not fence arbitrary external business systems.
+|A process whose registration may already have expired must stop clustered work rather than resume under an identity peers consider departed. The safety deadline is one heartbeat interval before lease expiry; a watchdog checks it every quarter interval (at most every second) and an unexpected client shutdown fences at once. This favors stopping an uncertain participant over continued service availability; it does not fence arbitrary external business systems.
 
 |External-cluster restart
 |No client recovery path.
@@ -251,6 +251,9 @@ members within a 30-second overall wait budget. Skip members that leave during
 the check; fail if every submitted check reports that its member left. Preserve explicit exact-name or
 wildcard configurations, installing packaged defaults dynamically only when the
 general `default` configuration matches. The cluster must permit those additions.
+Hazelcast resolves static configuration before dynamic configuration, so a static
+wildcard on a member that joins later shadows those defaults. Clients check each
+later member and log an error instead of failing the running node.
 
 This checks the configuration where it is applied while respecting operator
 settings. Clients cannot directly inspect member configuration. Failing startup

@@ -19,8 +19,10 @@ package io.vertx.spi.cluster.hazelcast;
 
 import com.hazelcast.client.HazelcastClient;
 import com.hazelcast.client.config.ClientConfig;
+import com.hazelcast.client.config.ClientConnectionStrategyConfig;
 import com.hazelcast.cluster.InitialMembershipEvent;
 import com.hazelcast.cluster.InitialMembershipListener;
+import com.hazelcast.cluster.Member;
 import com.hazelcast.cluster.MembershipEvent;
 import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.core.LifecycleEvent;
@@ -75,12 +77,12 @@ final class ClientMode implements HazelcastMode {
 
   private ClientConfig config;
   private final java.util.function.Function<ClientConfig, HazelcastInstance> instanceFactory;
-  private HazelcastInstance instance;
-  private String nodeId;
+  private volatile HazelcastInstance instance;
+  private volatile String nodeId;
   private long leaseTtlSeconds;
   private long heartbeatIntervalSeconds;
   private long healthCheckTimeoutMillis;
-  private boolean registrationPublished;
+  private volatile boolean registrationPublished;
   private volatile boolean leaving;
   private volatile ScheduledExecutorService heartbeatExecutor;
   private volatile ExecutorService renewalExecutor;
@@ -91,6 +93,7 @@ final class ClientMode implements HazelcastMode {
   private volatile boolean connected = true;
   private volatile boolean recovering;
   private volatile String clusterEpoch;
+  private volatile RuntimeException memberConfigurationFailure;
   private final AtomicLong connectionGeneration = new AtomicLong();
   private final Object lifecycleLock = new Object();
 
@@ -131,6 +134,17 @@ final class ClientMode implements HazelcastMode {
     if (heartbeatIntervalSeconds > leaseTtlSeconds / 3) {
       throw new IllegalArgumentException(HEARTBEAT_INTERVAL_SECONDS + " must be at most one third of "
           + LEASE_TTL_SECONDS);
+    }
+    var strategy = config.getConnectionStrategyConfig();
+    if (strategy.getReconnectMode() == ClientConnectionStrategyConfig.ReconnectMode.OFF) {
+      // The client would shut itself down on the first disconnection while Vert.x kept running on a stale lease.
+      throw new IllegalArgumentException("Client mode requires reconnect-mode ON or ASYNC; OFF shuts the Hazelcast "
+        + "client down on disconnection while the Vert.x node keeps running");
+    }
+    if (strategy.isAsyncStart()) {
+      // Bootstrap must run on a connected client, and the initial CLIENT_CONNECTED must not look like a reconnection.
+      throw new IllegalArgumentException("Client mode requires async-start=false: the manager bootstraps Vert.x "
+        + "objects on the cluster before join completes");
     }
     var network = config.getNetworkConfig();
     boolean addresses = !network.getAddresses().isEmpty();
@@ -183,6 +197,7 @@ final class ClientMode implements HazelcastMode {
       leaving = false;
       instance = null;
       nodeId = UUID.randomUUID().toString();
+      memberConfigurationFailure = null;
       membershipListenerId = null;
       lastRenewal.set(0);
       leaseLost.set(false);
@@ -217,7 +232,8 @@ final class ClientMode implements HazelcastMode {
   /**
    * Validate and install Vert.x object configuration on every member, waiting at most {@code timeoutMillis} overall.
    * A member that leaves while running the task is skipped: dynamic configuration installed on any surviving member
-   * reaches the others, and members that join later receive it from the cluster.
+   * reaches the others, and members that join later receive it from the cluster. On those later members a matching
+   * static wildcard still takes precedence, so they are checked again when they join.
    */
   static void installConfiguration(HazelcastInstance instance, long timeoutMillis) {
     // Repeat bootstrap after a cluster change: dynamic configuration is also lost on a full restart.
@@ -250,6 +266,45 @@ final class ClientMode implements HazelcastMode {
     }
   }
 
+  /**
+   * Check a member that joined after bootstrap. Hazelcast resolves static configuration before dynamic configuration
+   * by default, so the exact-name configuration installed at bootstrap does not override a static wildcard (such as
+   * {@code *} with a time-to-live) on a member that joins later. Such a member would expire Vert.x records in the
+   * partitions it owns. The node keeps running, because the problem is in the member's configuration, but the error is
+   * logged and kept for diagnostics.
+   */
+  private void verifyJoinedMember(Member member) {
+    HazelcastInstance current = instance;
+    if (current == null || leaving) return;
+    try {
+      verifyMemberConfiguration(current, member, CONFIGURATION_TIMEOUT_MILLIS);
+    } catch (RuntimeException failure) {
+      memberConfigurationFailure = failure;
+      log.error("Hazelcast member " + member + " joined with a configuration that is incompatible with Vert.x "
+        + "internal objects; fix its static configuration", failure);
+    }
+  }
+
+  /** Run the configuration check on one member, waiting at most {@code timeoutMillis}. A departed member is ignored. */
+  static void verifyMemberConfiguration(HazelcastInstance instance, Member member, long timeoutMillis) {
+    try {
+      instance.getExecutorService("__vertx.config").submitToMember(new ConfigureVertxObjects(), member)
+        .get(timeoutMillis, TimeUnit.MILLISECONDS);
+    } catch (InterruptedException failure) {
+      Thread.currentThread().interrupt();
+      throw new VertxException("Interrupted while checking Hazelcast member " + member, failure);
+    } catch (TimeoutException failure) {
+      throw new VertxException("Timed out after " + timeoutMillis + " ms checking Hazelcast member " + member, failure);
+    } catch (ExecutionException failure) {
+      if (memberLeft(failure) != null) return;
+      throw new VertxException("Hazelcast member " + member + " has an incompatible configuration for Vert.x objects",
+        failure.getCause());
+    }
+  }
+
+  /** The last incompatible configuration found on a member that joined after bootstrap, or {@code null}. */
+  RuntimeException memberConfigurationFailure() { return memberConfigurationFailure; }
+
   private static MemberLeftException memberLeft(ExecutionException failure) {
     if (failure instanceof MemberLeftException) return (MemberLeftException) failure;
     return failure.getCause() instanceof MemberLeftException ? (MemberLeftException) failure.getCause() : null;
@@ -263,6 +318,20 @@ final class ClientMode implements HazelcastMode {
 
   @Override
   public void stateChanged(HazelcastClusterManager manager, LifecycleEvent event) {
+    if (event.getState() == LifecycleEvent.LifecycleState.SHUTTING_DOWN) {
+      // Only stop() and leaving() shut the owned client down on purpose; anything else (for example a client
+      // shutdown hook or an internal shutdown) leaves this node without a renewable lease.
+      synchronized (lifecycleLock) {
+        connected = false;
+        recovering = true;
+        connectionGeneration.incrementAndGet();
+      }
+      if (!leaving && registrationPublished && manager.isActive()) {
+        log.error("The Hazelcast client is shutting down while Vert.x is still running");
+        loseLease(manager);
+      }
+      return;
+    }
     // Lifecycle callbacks must never wait for the mode lock held by blocking map operations.
     synchronized (lifecycleLock) {
       switch (event.getState()) {
@@ -341,6 +410,8 @@ final class ClientMode implements HazelcastMode {
       @Override
       public void memberAdded(MembershipEvent event) {
         registry.memberAdded(manager, event.getMember());
+        Member member = event.getMember();
+        manager.executeClusterEvent(() -> verifyJoinedMember(member));
       }
 
       @Override
@@ -379,16 +450,36 @@ final class ClientMode implements HazelcastMode {
     });
     heartbeatExecutor.scheduleAtFixedRate(() -> heartbeat(manager), heartbeatIntervalSeconds,
       heartbeatIntervalSeconds, TimeUnit.SECONDS);
+    long watchdogPeriod = watchdogPeriodMillis(heartbeatIntervalSeconds);
+    heartbeatExecutor.scheduleAtFixedRate(() -> checkLeaseDeadline(manager), watchdogPeriod, watchdogPeriod,
+      TimeUnit.MILLISECONDS);
+  }
+
+  /**
+   * The watchdog runs much more often than renewal so that fencing happens close to the safety deadline (one heartbeat
+   * interval before expiry). Checking only once per heartbeat could detect the deadline up to a full interval late,
+   * which is at lease expiry.
+   */
+  static long watchdogPeriodMillis(long heartbeatIntervalSeconds) {
+    return Math.max(1, Math.min(1000, TimeUnit.SECONDS.toMillis(heartbeatIntervalSeconds) / 4));
+  }
+
+  /** @return whether the lease safety deadline has passed and the node was fenced */
+  private boolean checkLeaseDeadline(HazelcastClusterManager manager) {
+    if (leaving || leaseLost.get()) return leaseLost.get();
+    // Check the last acknowledged renewal independently of blocked Hazelcast calls and Vert.x event loops.
+    if (System.nanoTime() - lastRenewal.get()
+      >= TimeUnit.SECONDS.toNanos(leaseTtlSeconds - heartbeatIntervalSeconds)) {
+      loseLease(manager);
+      return true;
+    }
+    return false;
   }
 
   private void heartbeat(HazelcastClusterManager manager) {
     if (leaving || leaseLost.get()) return;
     long started = System.nanoTime();
-    // Check the last acknowledged renewal independently of blocked Hazelcast calls and Vert.x event loops.
-    if (started - lastRenewal.get() >= TimeUnit.SECONDS.toNanos(leaseTtlSeconds - heartbeatIntervalSeconds)) {
-      loseLease(manager);
-      return;
-    }
+    if (checkLeaseDeadline(manager)) return;
     long generation = connectionGeneration.get();
     if (!connected || recovering) return;
     if (!renewalPending.compareAndSet(-1, generation)) return;
@@ -452,13 +543,22 @@ final class ClientMode implements HazelcastMode {
     if (renewalExecutor != null) renewalExecutor.shutdownNow();
     UUID membershipId = membershipListenerId;
     membershipListenerId = null;
+    if (!clientRunning()) return;
     NodeRegistry.removeListeners(
       () -> { if (membershipId != null) instance.getCluster().removeMembershipListener(membershipId); },
       () -> registry.leaving(manager));
   }
 
   @Override
-  public void cleanup(HazelcastClusterManager manager) { registry.cleanup(manager); }
+  public void cleanup(HazelcastClusterManager manager) {
+    // A client that already shut down cannot remove anything; its lease expires and peers clean up after it.
+    if (clientRunning()) registry.cleanup(manager);
+  }
+
+  private boolean clientRunning() {
+    HazelcastInstance current = instance;
+    return current != null && current.getLifecycleService().isRunning();
+  }
 
   @Override
   public boolean isHealthy() {

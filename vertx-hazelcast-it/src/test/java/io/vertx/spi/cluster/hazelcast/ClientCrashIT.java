@@ -52,7 +52,9 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -334,6 +336,87 @@ public class ClientCrashIT {
     renewalThread.get().join(5000);
     assertFalse(renewalThread.get().isAlive(), "Closing the client must stop its renewal thread");
     assertFalse(member.getMap("__vertx.nodeInfo").containsKey(blockedManager.getNodeId()));
+  }
+
+  @Test
+  public void unexpectedClientShutdownFencesTheNodeWithoutWaitingForTheWatchdog() throws Exception {
+    var address = member.getCluster().getLocalMember().getAddress();
+    HazelcastClusterManager shutdownManager = new HazelcastClusterManager(
+      clientConfig(member.getConfig().getClusterName(), address.getHost() + ":" + address.getPort()));
+    CountDownLatch leaseLost = new CountDownLatch(1);
+    shutdownManager.setClientLeaseLossHandler(node -> leaseLost.countDown());
+    Vertx node = await(Vertx.builder().with(options()).withClusterManager(shutdownManager).buildClustered());
+    try {
+      eventually(() -> assertTrue(shutdownManager.isHealthy()));
+      long shutdownAt = System.nanoTime();
+      shutdownManager.getHazelcastInstance().getLifecycleService().shutdown();
+      // The six-second lease with a one-second heartbeat would take five seconds to fence through the watchdog.
+      assertTrue(leaseLost.await(3, TimeUnit.SECONDS), "Client shutdown must fence the node");
+      assertTrue(System.nanoTime() - shutdownAt < TimeUnit.SECONDS.toNanos(3));
+      assertFalse(shutdownManager.isHealthy());
+    } finally {
+      await(node.close());
+    }
+  }
+
+  @Test
+  public void watchdogFencesWithinOneCheckPeriodOfTheSafetyDeadline() throws Exception {
+    AtomicBoolean blockRenewals = new AtomicBoolean();
+    AtomicLong lastRenewalSent = new AtomicLong();
+    CountDownLatch release = new CountDownLatch(1);
+    var address = member.getCluster().getLocalMember().getAddress();
+    ClientConfig config = clientConfig(member.getConfig().getClusterName(), address.getHost() + ":"
+        + address.getPort());
+    ClientMode mode = new ClientMode(config, cfg -> {
+      HazelcastInstance actual = HazelcastClient.newHazelcastClient(cfg);
+      return (HazelcastInstance) Proxy.newProxyInstance(HazelcastInstance.class.getClassLoader(),
+        new Class<?>[] {HazelcastInstance.class}, (proxy, method, args) -> {
+          try {
+            Object result = method.invoke(actual, args);
+            if (method.getName().equals("getMap") && "__vertx.nodeInfo".equals(args[0])) {
+              return Proxy.newProxyInstance(IMap.class.getClassLoader(), new Class<?>[] {IMap.class},
+                (mapProxy, mapMethod, mapArgs) -> {
+                  if (mapMethod.getName().equals("setTtl")) {
+                    if (blockRenewals.get()) {
+                      assertTrue(release.await(20, TimeUnit.SECONDS));
+                    } else {
+                      lastRenewalSent.set(System.nanoTime());
+                    }
+                  }
+                  try {
+                    return mapMethod.invoke(result, mapArgs);
+                  } catch (InvocationTargetException failure) {
+                    throw failure.getCause();
+                  }
+                });
+            }
+            return result;
+          } catch (InvocationTargetException failure) {
+            throw failure.getCause();
+          }
+        });
+    });
+    HazelcastClusterManager watchedManager = new HazelcastClusterManager(mode);
+    AtomicLong lostAt = new AtomicLong();
+    CountDownLatch leaseLost = new CountDownLatch(1);
+    watchedManager.setClientLeaseLossHandler(node -> {
+      lostAt.set(System.nanoTime());
+      leaseLost.countDown();
+    });
+    Vertx node = await(Vertx.builder().with(options()).withClusterManager(watchedManager).buildClustered());
+    try {
+      eventually(() -> assertTrue(lastRenewalSent.get() != 0, "At least one renewal must succeed"));
+      blockRenewals.set(true);
+      assertTrue(leaseLost.await(10, TimeUnit.SECONDS));
+      // Six-second lease, one-second heartbeat: the safety deadline is five seconds after the last renewal was sent.
+      // Renewals sent while blocking was being enabled can only make the measured interval shorter.
+      long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(lostAt.get() - lastRenewalSent.get());
+      assertTrue(elapsedMillis <= 5_000 + ClientMode.watchdogPeriodMillis(1) + 500,
+        "Fenced " + elapsedMillis + " ms after the last renewal; the lease expires at 6000 ms");
+    } finally {
+      release.countDown();
+      await(node.close());
+    }
   }
 
   private boolean hasSubscriptions(String nodeId) {
