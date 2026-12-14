@@ -66,7 +66,9 @@ public class Lifecycle {
         }
         latch.countDown();
       });
-      latch.await(2, TimeUnit.MINUTES);
+      if (!latch.await(2, TimeUnit.MINUTES)) {
+        throw new AssertionError("Vert.x did not close within two minutes");
+      }
     }
   }
 
