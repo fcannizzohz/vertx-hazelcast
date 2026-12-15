@@ -120,62 +120,99 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
   public void join(Completable<Void> promise) {
     vertx.<Void>executeBlocking(() -> {
       if (!active) {
-        active = true;
+        try {
+          active = true;
 
-        lockReleaseExec = Executors.newCachedThreadPool(r -> new Thread(r, "vertx-hazelcast-service-release-lock-thread"));
+          lockReleaseExec = Executors.newCachedThreadPool(r -> new Thread(r, "vertx-hazelcast-service-release-lock-thread"));
 
-        eventExecutor = Executors.newSingleThreadExecutor(r -> {
-          Thread thread = new Thread(r, "vertx-hazelcast-service-event-thread");
-          thread.setDaemon(true);
-          return thread;
-        });
+          eventExecutor = Executors.newSingleThreadExecutor(r -> {
+            Thread thread = new Thread(r, "vertx-hazelcast-service-event-thread");
+            thread.setDaemon(true);
+            return thread;
+          });
 
-        // The hazelcast instance has not been passed using the constructor.
-        if (!customHazelcastCluster) {
-          if (conf == null) {
-            conf = loadConfig();
+          // The hazelcast instance has not been passed using the constructor.
+          if (!customHazelcastCluster) {
             if (conf == null) {
-              log.warn("Cannot find cluster configuration on 'vertx.hazelcast.config' system property, on the classpath, " +
-                "or specified programmatically. Using default hazelcast configuration");
-              conf = new Config();
+              conf = loadConfig();
+              if (conf == null) {
+                log.warn("Cannot find cluster configuration on 'vertx.hazelcast.config' system property, on the classpath, " +
+                  "or specified programmatically. Using default hazelcast configuration");
+                conf = new Config();
+              }
+            }
+
+            // We have our own shutdown hook and need to ensure ours runs before Hazelcast is shutdown
+            conf.setProperty("hazelcast.shutdownhook.enabled", "false");
+
+            nodeId = UUID.randomUUID().toString();
+            conf.getMemberAttributeConfig().setAttribute(NODE_ID_ATTRIBUTE, nodeId);
+
+            hazelcast = Hazelcast.newHazelcastInstance(conf);
+          } else {
+            nodeId = hazelcast.getCluster().getLocalMember().getAttribute(NODE_ID_ATTRIBUTE);
+            if (nodeId == null) {
+              throw new VertxException("Vert.x node id not defined in Hazelcast member attributes", true);
             }
           }
 
-          // We have our own shutdown hook and need to ensure ours runs before Hazelcast is shutdown
-          conf.setProperty("hazelcast.shutdownhook.enabled", "false");
 
-          nodeId = UUID.randomUUID().toString();
-          conf.getMemberAttributeConfig().setAttribute(NODE_ID_ATTRIBUTE, nodeId);
-
-          hazelcast = Hazelcast.newHazelcastInstance(conf);
-        } else {
-          nodeId = hazelcast.getCluster().getLocalMember().getAttribute(NODE_ID_ATTRIBUTE);
-          if (nodeId == null) {
-            throw new VertxException("Vert.x node id not defined in Hazelcast member attributes", true);
+          Module hzMod = NetworkConfig.class.getModule();
+          if (PlatformDependent.isOsx() && hzMod.isNamed()) {
+            NetworkConfig cfg = hazelcast.getConfig().getNetworkConfig();
+            if (cfg.getJoin().getMulticastConfig().isEnabled()) {
+              throw new VertxException("Hazelcast detected on module path multicast join not supported on Mac");
+            }
           }
+
+          subsMapHelper = new SubsMapHelper(hazelcast, registrationListener);
+
+          membershipListenerId = hazelcast.getCluster().addMembershipListener(this);
+          lifecycleListenerId = hazelcast.getLifecycleService().addLifecycleListener(this);
+
+          nodeInfoMap = hazelcast.getMap("__vertx.nodeInfo");
+
+          objectProvider.onJoin(vertx, new ConversionUtils(), hazelcast, lockReleaseExec);
+        } catch (Throwable failure) {
+          rollbackJoin(failure);
+          throw failure;
         }
-
-
-        Module hzMod = NetworkConfig.class.getModule();
-        if (PlatformDependent.isOsx() && hzMod.isNamed()) {
-          NetworkConfig cfg = hazelcast.getConfig().getNetworkConfig();
-          if (cfg.getJoin().getMulticastConfig().isEnabled()) {
-            throw new VertxException("Hazelcast detected on module path multicast join not supported on Mac");
-          }
-        }
-
-        subsMapHelper = new SubsMapHelper(hazelcast, registrationListener);
-
-        membershipListenerId = hazelcast.getCluster().addMembershipListener(this);
-        lifecycleListenerId = hazelcast.getLifecycleService().addLifecycleListener(this);
-
-        nodeInfoMap = hazelcast.getMap("__vertx.nodeInfo");
-
-        objectProvider.onJoin(vertx, new ConversionUtils(), hazelcast, lockReleaseExec);
 
       }
       return null;
     }).onComplete(promise);
+  }
+
+  private void rollbackJoin(Throwable failure) {
+    active = false;
+    if (membershipListenerId != null) {
+      cleanupFailedJoin(failure, () -> hazelcast.getCluster().removeMembershipListener(membershipListenerId));
+    }
+    if (lifecycleListenerId != null) {
+      cleanupFailedJoin(failure, () -> hazelcast.getLifecycleService().removeLifecycleListener(lifecycleListenerId));
+    }
+    if (eventExecutor != null) cleanupFailedJoin(failure, eventExecutor::shutdownNow);
+    if (lockReleaseExec != null) cleanupFailedJoin(failure, lockReleaseExec::shutdownNow);
+    if (subsMapHelper != null) cleanupFailedJoin(failure, subsMapHelper::close);
+    if (!customHazelcastCluster && hazelcast != null) {
+      cleanupFailedJoin(failure, hazelcast::shutdown);
+      hazelcast = null;
+    }
+    membershipListenerId = null;
+    lifecycleListenerId = null;
+    eventExecutor = null;
+    lockReleaseExec = null;
+    subsMapHelper = null;
+    nodeInfoMap = null;
+    nodeId = null;
+  }
+
+  private static void cleanupFailedJoin(Throwable failure, Runnable cleanup) {
+    try {
+      cleanup.run();
+    } catch (Throwable cleanupFailure) {
+      if (cleanupFailure != failure) failure.addSuppressed(cleanupFailure);
+    }
   }
 
   @Override

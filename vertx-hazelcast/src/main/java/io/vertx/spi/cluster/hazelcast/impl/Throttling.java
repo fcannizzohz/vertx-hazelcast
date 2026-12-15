@@ -154,6 +154,7 @@ public class Throttling {
     synchronized (condition) {
       int i = counter.getAndSet(-1);
       if (i == 0) {
+        executorService.shutdown();
         return;
       }
       boolean interrupted = false;
@@ -164,6 +165,7 @@ public class Throttling {
           interrupted = true;
         }
       } while (counter.get() != -(i + 1));
+      executorService.shutdown();
       if (interrupted) {
         Thread.currentThread().interrupt();
       }

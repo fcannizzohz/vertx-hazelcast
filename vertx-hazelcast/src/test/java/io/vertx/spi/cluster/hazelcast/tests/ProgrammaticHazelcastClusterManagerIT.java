@@ -78,6 +78,42 @@ public class ProgrammaticHazelcastClusterManagerIT extends AsyncTestBase {
     testProgrammatic(mgr, instance.getConfig());
   }
 
+  @Test
+  public void testFailedJoinKeepsSuppliedMemberRunningAndCanRetry() throws Exception {
+    Config config = TestClusterManager.getConf(createConfig());
+    config.getMemberAttributeConfig().removeAttribute("__vertx.nodeId");
+    HazelcastInstance instance = Hazelcast.newHazelcastInstance(config);
+    Vertx vertx = Vertx.vertx();
+    try {
+      HazelcastClusterManager manager = new HazelcastClusterManager(instance);
+      manager.init(vertx);
+      io.vertx.core.Promise<Void> failed = io.vertx.core.Promise.promise();
+      manager.join(failed);
+      try {
+        failed.future().toCompletionStage().toCompletableFuture().get(15, java.util.concurrent.TimeUnit.SECONDS);
+        fail("Expected join to fail without a node ID");
+      } catch (java.util.concurrent.ExecutionException failure) {
+        assertTrue(failure.getCause().getMessage().contains("node id"));
+      }
+      assertFalse(manager.isActive());
+      assertTrue(instance.getLifecycleService().isRunning());
+
+      // A second join must attempt startup again, and retain the same supplied instance.
+      io.vertx.core.Promise<Void> retry = io.vertx.core.Promise.promise();
+      manager.join(retry);
+      try {
+        retry.future().toCompletionStage().toCompletableFuture().get(15, java.util.concurrent.TimeUnit.SECONDS);
+        fail("Expected retry to fail without a node ID");
+      } catch (java.util.concurrent.ExecutionException failure) {
+        assertTrue(failure.getCause().getMessage().contains("node id"));
+      }
+      assertSame(instance, manager.getHazelcastInstance());
+    } finally {
+      vertx.close().toCompletionStage().toCompletableFuture().get(15, java.util.concurrent.TimeUnit.SECONDS);
+      instance.shutdown();
+    }
+  }
+
   private Config createConfig() {
     Config config = new Config()
       .setProperty("hazelcast.wait.seconds.before.join", "0")

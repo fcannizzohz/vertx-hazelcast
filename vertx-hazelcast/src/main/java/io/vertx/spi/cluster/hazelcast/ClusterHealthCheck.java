@@ -10,7 +10,7 @@
  */
 package io.vertx.spi.cluster.hazelcast;
 
-import com.hazelcast.partition.PartitionService;
+import com.hazelcast.core.HazelcastInstance;
 import io.vertx.codegen.annotations.VertxGen;
 import io.vertx.core.Handler;
 import io.vertx.core.Promise;
@@ -38,8 +38,9 @@ public interface ClusterHealthCheck {
       vertx.executeBlocking(() -> {
         VertxInternal vertxInternal = (VertxInternal) Vertx.currentContext().owner();
         HazelcastClusterManager clusterManager = (HazelcastClusterManager) vertxInternal.clusterManager();
-        PartitionService partitionService = clusterManager.getHazelcastInstance().getPartitionService();
-        return new Status().setOk(partitionService.isClusterSafe());
+        HazelcastInstance instance = clusterManager.getHazelcastInstance();
+        return new Status().setOk(clusterManager.isActive() && instance != null
+          && instance.getLifecycleService().isRunning() && instance.getPartitionService().isClusterSafe());
       }, false).onComplete(healthCheckPromise);
     };
   }
