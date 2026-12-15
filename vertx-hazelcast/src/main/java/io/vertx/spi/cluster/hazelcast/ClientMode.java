@@ -62,6 +62,7 @@ import java.util.concurrent.atomic.AtomicLong;
 final class ClientMode implements HazelcastMode {
 
   private static final Logger log = LoggerFactory.getLogger(ClientMode.class);
+  private static final String CLUSTER_INFO_MAP = "__vertx.clusterInfo";
   private static final long CONFIGURATION_TIMEOUT_MILLIS = TimeUnit.SECONDS.toMillis(30);
 
   public static final String LEASE_TTL_SECONDS = "vertx.hazelcast.client.lease.ttl.seconds";
@@ -85,6 +86,7 @@ final class ClientMode implements HazelcastMode {
   private UUID membershipListenerId;
   private volatile boolean connected = true;
   private volatile boolean recovering;
+  private volatile String clusterEpoch;
   private volatile RuntimeException memberConfigurationFailure;
   private final AtomicLong connectionGeneration = new AtomicLong();
   private final Object lifecycleLock = new Object();
@@ -196,6 +198,7 @@ final class ClientMode implements HazelcastMode {
       synchronized (lifecycleLock) {
         connected = true;
         recovering = false;
+        clusterEpoch = null;
         renewalPending.set(-1);
         connectionGeneration.incrementAndGet();
       }
@@ -203,6 +206,7 @@ final class ClientMode implements HazelcastMode {
     instance = instanceFactory.apply(config);
     try {
       installConfiguration();
+      clusterEpoch = readClusterEpoch();
       return instance;
     } catch (RuntimeException e) {
       try {
@@ -300,6 +304,12 @@ final class ClientMode implements HazelcastMode {
     return failure.getCause() instanceof MemberLeftException ? (MemberLeftException) failure.getCause() : null;
   }
 
+  private String readClusterEpoch() {
+    String proposed = UUID.randomUUID().toString();
+    String existing = instance.<String, String>getMap(CLUSTER_INFO_MAP).putIfAbsent("epoch", proposed);
+    return existing == null ? proposed : existing;
+  }
+
   @Override
   public void stateChanged(HazelcastClusterManager manager, LifecycleEvent event) {
     if (event.getState() == LifecycleEvent.LifecycleState.SHUTTING_DOWN) {
@@ -316,19 +326,66 @@ final class ClientMode implements HazelcastMode {
       }
       return;
     }
-    if (event.getState() == LifecycleEvent.LifecycleState.CLIENT_DISCONNECTED
-      || event.getState() == LifecycleEvent.LifecycleState.CLIENT_CHANGED_CLUSTER) {
-      synchronized (lifecycleLock) {
-        connected = false;
-        recovering = true;
-        connectionGeneration.incrementAndGet();
+    // Lifecycle callbacks must never wait for the mode lock held by blocking map operations.
+    synchronized (lifecycleLock) {
+      switch (event.getState()) {
+        case CLIENT_DISCONNECTED:
+          recovering = true;
+          connected = false;
+          connectionGeneration.incrementAndGet();
+          break;
+        case CLIENT_CONNECTED:
+        case CLIENT_CHANGED_CLUSTER:
+          recovering = true;
+          connected = true;
+          long generation = connectionGeneration.incrementAndGet();
+          manager.executeClusterEvent(() -> recover(manager, generation));
+          break;
+        default:
+          break;
       }
-      if (!leaving && registrationPublished && manager.isActive()) loseLease(manager);
     }
   }
 
   @Override
   public boolean isRecovering() { return recovering; }
+
+  private void recover(HazelcastClusterManager manager, long generation) {
+    if (!canRecover(manager, generation)) return;
+    try {
+      installConfiguration();
+      String nextEpoch = readClusterEpoch();
+      boolean newCluster = !nextEpoch.equals(clusterEpoch);
+      manager.recoverClientState(info -> {
+        synchronized (this) {
+          if (!canRecover(manager, generation)) throw new VertxException("Client connection changed during recovery");
+          long started = System.nanoTime();
+          HazelcastNodeInfo value = new HazelcastNodeInfo(info);
+          if (newCluster) {
+            manager.nodeInfoMap().put(nodeId, value, leaseTtlSeconds, TimeUnit.SECONDS);
+          } else if (!manager.nodeInfoMap().executeOnKey(nodeId, new UpdateNodeInfo(value))
+            || !manager.nodeInfoMap().setTtl(nodeId, leaseTtlSeconds, TimeUnit.SECONDS)) {
+            loseLease(manager);
+            throw new VertxException("Cannot recover an expired lease in the same cluster");
+          }
+          if (!canRecover(manager, generation)) throw new VertxException("Client connection changed during recovery");
+          lastRenewal.set(started);
+        }
+      }, newCluster);
+      synchronized (lifecycleLock) {
+        if (canRecover(manager, generation)) {
+          clusterEpoch = nextEpoch;
+          renewalPending.set(-1);
+          recovering = false;
+        }
+      }
+    } catch (RuntimeException failure) {
+      if (canRecover(manager, generation)) {
+        log.error("Failed to restore Vert.x state after reconnecting to Hazelcast", failure);
+        loseLease(manager);
+      }
+    }
+  }
 
   private boolean canRecover(HazelcastClusterManager manager, long generation) {
     return manager.isActive() && connected && !leaving && !leaseLost.get()

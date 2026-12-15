@@ -527,6 +527,40 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
     }
   }
 
+  void recoverClientState(java.util.function.Consumer<NodeInfo> restoreRegistration, boolean newCluster) {
+    Set<String> previousNodes;
+    synchronized (registrationLock) {
+      NodeInfo currentNodeInfo;
+      synchronized (this) {
+        if (!active || nodeInfo == null) return;
+        currentNodeInfo = nodeInfo;
+      }
+      restoreRegistration.accept(currentNodeInfo);
+      synchronized (this) {
+        previousNodes = new HashSet<>(nodeIds);
+        if (newCluster) nodeIds.clear();
+      }
+    }
+
+    mode.refreshNodes(this);
+    subsMapHelper.republishOwnSubs();
+    registrationListener.registrationsLost();
+    // HAManager keeps its own HA description in memory and restores it on nodeAdded, including for self.
+    if (nodeListener != null) nodeListener.nodeAdded(nodeId);
+
+    Set<String> currentNodes = new HashSet<>(getNodes());
+    currentNodes.remove(nodeId);
+    synchronized (this) {
+      nodeIds.retainAll(currentNodes);
+    }
+    if (!newCluster) {
+      previousNodes.removeAll(currentNodes);
+      cleanSubsForDepartedNodes(previousNodes);
+      if (nodeListener != null) previousNodes.forEach(nodeListener::nodeLeft);
+    }
+    currentNodes.forEach(this::handleMemberAdded);
+  }
+
   private void handleMerged() {
     try {
       mode.refreshNodes(this);
