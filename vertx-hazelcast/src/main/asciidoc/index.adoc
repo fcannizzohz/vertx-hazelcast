@@ -169,7 +169,7 @@ Notice that the custom Hazelcast instance need to be configured with:
 CAUTION: The `__vertx.nodeId` is used by Vert.x as identifier of the node in the cluster.
 Make sure to configure unique values across members.
 
-IMPORTANT: Hazelcast clients or smart clients are not supported.
+Connect to an external cluster with <<clientmode,Hazelcast client mode>>. The cluster manager creates and owns its Hazelcast client.
 
 IMPORTANT: Make sure Hazelcast is started before and shut down after Vert.x.
 Also, the Hazelcast shutdown hook should be disabled (see xml example, or via system property).
@@ -492,9 +492,192 @@ You can also do it programmatically:
 ----
 
 
-=== Leaving a caller-owned Hazelcast member
+== Leaving a caller-owned Hazelcast member
 
 Closing Vert.x announces the node's departure while leaving the supplied Hazelcast
 member running. Other cluster managers must also support departure markers to
 observe this change. During a rolling upgrade, older managers can continue to
 list the node until the underlying Hazelcast member leaves.
+
+[[clientmode]]
+== Connect as a Hazelcast client
+
+Client mode works with Hazelcast Community Edition. Prepare the external members as described below, then supply a `ClientConfig`:
+
+[source,$lang]
+----
+{@link examples.Examples#clientMode()}
+----
+
+For local development with an existing `dev` member at `127.0.0.1:5701`, save this as `client-dev.xml`:
+
+[source,xml]
+----
+<hazelcast-client xmlns="http://www.hazelcast.com/schema/client-config"
+                  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                  xsi:schemaLocation="http://www.hazelcast.com/schema/client-config
+                  https://www.hazelcast.com/schema/client-config/hazelcast-client-config-5.6.xsd">
+  <cluster-name>dev</cluster-name>
+  <network>
+    <cluster-members>
+      <address>127.0.0.1:5701</address>
+    </cluster-members>
+  </network>
+</hazelcast-client>
+----
+
+[source,bash]
+----
+java -Dvertx.hazelcast.mode=client -Dvertx.hazelcast.client.config=client-dev.xml -jar ... -cluster
+----
+
+Use deployment-specific addresses or discovery for production. To load client XML explicitly in code:
+
+[source,$lang]
+----
+{@link examples.Examples#clientModeFromXml()}
+----
+
+=== Using Near Cache
+
+A client-side https://docs.hazelcast.com/hazelcast/5.6/cluster-performance/near-cache[Near Cache] can serve
+repeated application map reads locally. Configure it for specific application map names in `ClientConfig` or
+client XML, where reads dominate and eventual consistency is acceptable. Cache misses and writes still access
+the cluster; caching consumes client memory and may return stale values while invalidations propagate.
+
+CAUTION: Keep Near Cache configuration scoped to suitable application maps. Avoid wildcards that match internal
+`__vertx.*` objects: cached coordination or registration data can compromise HA, discovery and readiness checks.
+The subscription `MultiMap` does not support Near Cache, and lock operations and atomic counter updates still
+execute remotely.
+
+=== Prepare external members
+
+[#_preparing_the_hazelcast_member_classpath]
+==== Member classpath
+
+Install the application's version of `vertx-hazelcast` and its runtime dependencies on *every* member, including members added later.
+All Vert.x nodes must use the same cluster-manager version. During upgrades, upgrade members before clients.
+Member-side code supports atomic counters, lease-preserving node updates, and configuration checks;
+internal maps also use Vert.x serialization classes.
+
+For a standalone member, save this `pom.xml` in a separate directory:
+
+[source,xml,subs="+attributes"]
+----
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>example</groupId>
+  <artifactId>vertx-hazelcast-member</artifactId>
+  <version>1.0</version>
+  <dependencies>
+    <dependency>
+      <groupId>${maven.groupId}</groupId>
+      <artifactId>${maven.artifactId}</artifactId>
+      <version>${maven.version}</version>
+    </dependency>
+  </dependencies>
+</project>
+----
+
+Copy the runtime jars and start Hazelcast:
+
+[source,bash]
+----
+mvn dependency:copy-dependencies -DincludeScope=runtime -DoutputDirectory=member-lib
+java -Dhazelcast.config=cluster.xml -cp 'member-lib/*' com.hazelcast.core.server.HazelcastMemberStarter
+----
+
+Here `cluster.xml` configures the standalone member, including the client's cluster name and the internal objects
+in <<_internal_objects_and_permissions>>. The native `hazelcast.config` property applies to this standalone process. For containers or services,
+add the same runtime jars to the member classpath.
+
+[[_internal_objects_and_permissions]]
+==== Internal objects and permissions
+
+Keep `__vertx.*` objects within one Hazelcast cluster; do not replicate them between clusters, including via WAN replication.
+At startup and after an external-cluster restart, the client checks every member's effective configuration:
+
+* `__vertx.subs` must use `SET` values.
+* `__vertx.haInfo`, `__vertx.nodeInfo` and `__vertx.clusterInfo` must have no TTL or max-idle expiry.
+  Disable eviction or size these maps well above the number of Vert.x nodes to avoid losing registrations and HA state.
+* Exact-name and wildcard configurations are preserved. If only the general `default` matches, the manager installs
+  packaged defaults dynamically: one backup and `SET` values for subscriptions. The cluster must allow dynamic configuration.
+  If a catch-all wildcard enables expiry, add exact-name configurations without expiry for the three maps.
+* Put those exact-name configurations in every member's static configuration. Hazelcast resolves static configuration,
+  including wildcards, before dynamic configuration, so the defaults installed at startup do not override a matching
+  static wildcard on a member that joins later. Clients check each member that joins after startup and log an error
+  if its configuration would expire Vert.x records; the node keeps running, so fix the member configuration.
+
+Secured clusters must allow tasks on the `__vertx.config` executor.
+Each member has 30 seconds to answer configuration checks; departing members are skipped. Failure rolls back startup
+and closes the owned client; the manager can retry `join()`.
+
+=== Crash detection and leases
+
+Client nodes register in `__vertx.nodeInfo` with renewable leases. This detects failures such as `SIGKILL`, OOM kills
+and lost hosts. A surviving Vert.x node handles expiry by removing subscriptions, notifying `registrationsLost`
+and `nodeLeft`, and allowing HA failover and cleanup. HA still requires an eligible survivor and its configured quorum.
+Allow the lease TTL plus Hazelcast's expiration-event delivery delay for detection.
+
+Set these properties in `ClientConfig`, client XML `<properties>`, or JVM system properties.
+Explicit client configuration takes precedence over JVM properties:
+
+[cols="3,1,3",options="header"]
+|===
+|Property |Default |Meaning
+|`vertx.hazelcast.client.lease.ttl.seconds` |60 |Lifetime of an unrenewed registration; allow for GC pauses and outages.
+|`vertx.hazelcast.client.heartbeat.interval.seconds` |10 |Positive renewal interval, at most one third of the TTL.
+|`vertx.hazelcast.client.healthcheck.timeout.millis` |1000 |Positive timeout for readiness registry reads.
+|===
+
+The client connection strategy must keep `reconnect-mode` at `ON` (the default) or `ASYNC`, and `async-start` at
+`false` (the default). With `reconnect-mode` `OFF` the Hazelcast client shuts down on its first disconnection, and
+with `async-start` the manager could bootstrap before the client is connected; both are rejected at startup.
+
+Renewals use `setTtl`, which cannot recreate expired entries, on a dedicated thread independent of Vert.x workers
+and the lease watchdog. Registration updates preserve expiry. If renewal is not acknowledged by the safety deadline
+(one heartbeat interval before expiry), or the entry expires, the client becomes unhealthy and stops renewal and recovery.
+The watchdog checks the deadline every quarter heartbeat interval, at most once per second, so it acts close to the
+deadline rather than up to an interval late. An unexpected shutdown of the Hazelcast client counts as lease loss at once.
+By default, lease loss closes Vert.x, including HTTP servers, without exiting the JVM. Restart the node for a new identity.
+
+To customize the action, install a handler before joining, for example to exit after closing Vert.x:
+
+[source,$lang]
+----
+{@link examples.Examples#clientLeaseLoss(io.vertx.spi.cluster.hazelcast.HazelcastClusterManager)}
+----
+
+The handler runs once per lost lease on the detecting thread, possibly the watchdog. It must initiate shutdown
+without blocking and is responsible for stopping clustered work. If it throws, the manager closes Vert.x.
+A custom handler does not extend the deadline or permit reuse of the expired identity.
+
+Clean shutdown removes the registration immediately. Member-mode nodes use Hazelcast membership events rather
+than client leases. Both modes observe these events, including during split-brain healing or registry loss;
+data-only members without a Vert.x node attribute do not announce Vert.x departures.
+
+=== Recovery after a cluster restart
+
+On `CLIENT_CONNECTED` or `CLIENT_CHANGED_CLUSTER`, clients recheck internal configuration and restore their
+registration, local subscriptions and live HA descriptions. They invalidate registration caches and reconcile
+membership while retaining Vert.x instances, node IDs, listeners and deployments.
+
+The non-expiring generation marker in `__vertx.clusterInfo` distinguishes lost cluster state from a reconnect to
+existing state. A new generation permits fresh leases; the same generation requires the previous lease to remain
+valid. Expired or removed leases are never resurrected, and renewal replies from earlier connections are ignored.
+Do not delete the marker independently of other internal state.
+
+Readiness stays down until recovery finishes. Recovery must complete before the lease safety deadline or the
+lease-loss action runs. Size the TTL for expected outages, including planned maintenance.
+
+Recovery restores surviving processes' Vert.x metadata. Application maps, counters and locks need Hazelcast
+persistence or application recovery to survive a full restart. Lost HA descriptions from processes that also died
+cannot be reconstructed, and peers lost during a restart do not produce `nodeLeft` callbacks in the new generation.
+
+[#_client_readiness]
+=== Readiness
+
+In client mode, the <<one-by-one,cluster health check>> remotely reads the local node's registration to confirm
+connectivity and membership. It does not check partition safety. Disconnection, recovery or a registry-read timeout
+reports down; other remote errors fail the procedure. `getNodes()` returns the last local discovery snapshot,
+so it cannot establish connectivity during an outage.
