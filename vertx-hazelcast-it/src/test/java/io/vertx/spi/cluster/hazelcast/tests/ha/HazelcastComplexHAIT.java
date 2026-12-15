@@ -14,41 +14,43 @@
  * under the License.
  */
 
-package io.vertx.spi.cluster.hazelcast.tests.eventbus;
+package io.vertx.spi.cluster.hazelcast.tests.ha;
 
-import io.vertx.spi.cluster.hazelcast.tests.Lifecycle;
-import io.vertx.spi.cluster.hazelcast.tests.LoggingTestWatcher;
 import io.vertx.core.Vertx;
 import io.vertx.core.spi.cluster.ClusterManager;
-import io.vertx.spi.cluster.hazelcast.tests.TestClusterManager;
+import io.vertx.spi.cluster.hazelcast.tests.ClusterModeTestRule;
+import io.vertx.spi.cluster.hazelcast.tests.ClusterModeTestRule.Mode;
 import org.junit.Rule;
+import org.junit.runner.RunWith;
+import org.junit.runners.Parameterized;
 
-import java.math.BigInteger;
 import java.util.List;
-import java.util.Random;
 
 /**
  * @author <a href="http://tfox.org">Tim Fox</a>
+ * @author <a href="https://smartrics.it">Fabrizio Cannizzo</a>
  */
-public class HazelcastClusteredEventbusIT extends io.vertx.tests.eventbus.ClusteredEventBusTest {
+@RunWith(Parameterized.class)
+public class HazelcastComplexHAIT extends io.vertx.tests.ha.ComplexHATest {
+
+  @Parameterized.Parameters(name = "{0}")
+  public static Mode[] modes() {
+    return Mode.values();
+  }
+
+  @Parameterized.Parameter
+  public Mode mode;
 
   @Rule
-  public LoggingTestWatcher watchman = new LoggingTestWatcher();
-
-  @Override
-  public void setUp() throws Exception {
-    Random random = new Random();
-    System.setProperty("vertx.hazelcast.test.group.name", new BigInteger(128, random).toString(32));
-    super.setUp();
-  }
+  public ClusterModeTestRule cluster = new ClusterModeTestRule();
 
   @Override
   protected ClusterManager getClusterManager() {
-    return TestClusterManager.getClusterManager();
+    return cluster.getClusterManager(mode);
   }
 
   @Override
   protected void close(List<Vertx> clustered) throws Exception {
-    Lifecycle.closeClustered(clustered);
+    cluster.closeClustered(clustered);
   }
 }

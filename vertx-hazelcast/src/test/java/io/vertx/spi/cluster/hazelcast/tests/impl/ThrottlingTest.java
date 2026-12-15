@@ -29,6 +29,9 @@ import static java.util.concurrent.TimeUnit.*;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.assertFalse;
 
+/**
+ * @author <a href="https://smartrics.it">Fabrizio Cannizzo</a>
+ */
 public class ThrottlingTest {
 
   int threadCount = 4;

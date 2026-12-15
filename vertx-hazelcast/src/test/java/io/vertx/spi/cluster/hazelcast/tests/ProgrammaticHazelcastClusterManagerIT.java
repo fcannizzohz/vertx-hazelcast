@@ -107,7 +107,7 @@ public class ProgrammaticHazelcastClusterManagerIT extends AsyncTestBase {
       } catch (java.util.concurrent.ExecutionException failure) {
         assertTrue(failure.getCause().getMessage().contains("node id"));
       }
-      assertSame(instance, manager.getHazelcastInstance());
+      assertTrue(instance.getLifecycleService().isRunning());
     } finally {
       vertx.close().toCompletionStage().toCompletableFuture().get(15, java.util.concurrent.TimeUnit.SECONDS);
       instance.shutdown();
@@ -207,8 +207,7 @@ public class ProgrammaticHazelcastClusterManagerIT extends AsyncTestBase {
           assertNotNull(message);
           assertTrue(message.body().equals("hello"));
           testComplete();
-        });
-        vertx1.set(res.result());
+        }).completion().onComplete(onSuccess(v -> vertx1.set(res.result())));
       });
 
     assertWaitUntil(() -> vertx1.get() != null);
