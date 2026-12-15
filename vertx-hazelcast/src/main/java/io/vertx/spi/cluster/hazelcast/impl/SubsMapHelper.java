@@ -27,7 +27,15 @@ import io.vertx.core.spi.cluster.RegistrationInfo;
 import io.vertx.core.spi.cluster.RegistrationListener;
 import io.vertx.core.spi.cluster.RegistrationUpdateEvent;
 
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.locks.Lock;
@@ -36,6 +44,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * @author Thomas Segismont
+ * @author <a href="https://smartrics.it">Fabrizio Cannizzo</a>
  */
 public class SubsMapHelper implements EntryListener<String, HazelcastRegistrationInfo> {
 
@@ -52,9 +61,18 @@ public class SubsMapHelper implements EntryListener<String, HazelcastRegistratio
 
   public SubsMapHelper(HazelcastInstance hazelcast, RegistrationListener registrationListener) {
     throttling = new Throttling(this::getAndUpdate);
-    map = hazelcast.getMultiMap("__vertx.subs");
     this.registrationListener = registrationListener;
-    listenerId = map.addEntryListener(this, false);
+    try {
+      map = hazelcast.getMultiMap("__vertx.subs");
+      listenerId = map.addEntryListener(this, false);
+    } catch (RuntimeException | Error failure) {
+      try {
+        throttling.close();
+      } catch (RuntimeException | Error cleanupFailure) {
+        if (failure != cleanupFailure) failure.addSuppressed(cleanupFailure);
+      }
+      throw failure;
+    }
   }
 
   public List<RegistrationInfo> get(String address) {
@@ -210,7 +228,10 @@ public class SubsMapHelper implements EntryListener<String, HazelcastRegistratio
   }
 
   public void close() {
-    map.removeEntryListener(listenerId);
-    throttling.close();
+    try {
+      map.removeEntryListener(listenerId);
+    } finally {
+      throttling.close();
+    }
   }
 }

@@ -16,16 +16,16 @@
 
 package io.vertx.spi.cluster.hazelcast;
 
+import com.hazelcast.client.config.ClientConfig;
 import com.hazelcast.cluster.MembershipEvent;
 import com.hazelcast.cluster.MembershipListener;
 import com.hazelcast.config.Config;
-import com.hazelcast.config.NetworkConfig;
 import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.core.LifecycleEvent;
 import com.hazelcast.core.LifecycleListener;
 import com.hazelcast.map.IMap;
-import io.netty.util.internal.PlatformDependent;
 import io.vertx.core.Completable;
+import io.vertx.core.Handler;
 import io.vertx.core.Vertx;
 import io.vertx.core.VertxException;
 import io.vertx.core.internal.VertxInternal;
@@ -34,11 +34,25 @@ import io.vertx.core.internal.logging.LoggerFactory;
 import io.vertx.core.shareddata.AsyncMap;
 import io.vertx.core.shareddata.Counter;
 import io.vertx.core.shareddata.Lock;
-import io.vertx.core.spi.cluster.*;
-import io.vertx.spi.cluster.hazelcast.impl.*;
+import io.vertx.core.spi.cluster.ClusterManager;
+import io.vertx.core.spi.cluster.NodeInfo;
+import io.vertx.core.spi.cluster.NodeListener;
+import io.vertx.core.spi.cluster.RegistrationInfo;
+import io.vertx.core.spi.cluster.RegistrationListener;
+import io.vertx.spi.cluster.hazelcast.impl.ConversionUtils;
+import io.vertx.spi.cluster.hazelcast.impl.HazelcastNodeInfo;
+import io.vertx.spi.cluster.hazelcast.impl.HazelcastObjectProviderImpl;
+import io.vertx.spi.cluster.hazelcast.impl.SubsMapHelper;
+import io.vertx.spi.cluster.hazelcast.impl.SubsOpSerializer;
 import io.vertx.spi.cluster.hazelcast.spi.HazelcastObjectProvider;
 
-import java.util.*;
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.ServiceLoader;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
@@ -50,6 +64,7 @@ import java.util.concurrent.TimeUnit;
  * A cluster manager that uses Hazelcast
  *
  * @author <a href="http://tfox.org">Tim Fox</a>
+ * @author <a href="https://smartrics.it">Fabrizio Cannizzo</a>
  */
 public class HazelcastClusterManager implements ClusterManager, MembershipListener, LifecycleListener {
 
@@ -65,38 +80,40 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
   private NodeInfo nodeInfo;
   private SubsMapHelper subsMapHelper;
   private IMap<String, HazelcastNodeInfo> nodeInfoMap;
-  private UUID membershipListenerId;
-  private UUID lifecycleListenerId;
-  private Set<String> nodeIds = new HashSet<>();
+  private final Set<String> nodeIds = new HashSet<>();
 
   private NodeListener nodeListener;
   private RegistrationListener registrationListener;
   private volatile boolean active;
+  private volatile Handler<Vertx> clientLeaseLossHandler;
 
-  private final MemberMode mode;
-  private final NodeRegistry registry = new NodeRegistry();
+  private HazelcastMode mode;
+  private boolean explicitMode;
+  private Config pendingMemberConfig;
+  private ClientConfig pendingClientConfig;
+
+  private final Object lifecycleLock = new Object();
+  // Serialize remote registration writes without blocking callers reading local manager state.
   private final Object registrationLock = new Object();
-  private final HazelcastInstance suppliedMember;
-
   private ExecutorService lockReleaseExec;
   private ExecutorService eventExecutor;
+
+  private HazelcastMode mode() {
+    if (mode == null) {
+      mode = ConfigUtil.defaultMode();
+      if (mode instanceof MemberMode && pendingMemberConfig != null) mode.configureMember(pendingMemberConfig);
+      if (mode instanceof ClientMode && pendingClientConfig != null) mode.configureClient(pendingClientConfig);
+    }
+    return mode;
+  }
 
   /**
    * Constructor - gets config from classpath
    */
   public HazelcastClusterManager() {
-    this((HazelcastInstance) null, null);
-  }
-
-  private HazelcastClusterManager(HazelcastInstance instance, Config config) {
-    this.suppliedMember = instance;
-    this.hazelcast = instance;
-    this.mode = new MemberMode(instance);
-    mode.configure(config);
     ServiceLoader<HazelcastObjectProvider> loader = ServiceLoader.load(HazelcastObjectProvider.class);
-    Iterator<HazelcastObjectProvider> it = loader.iterator();
-    while (it.hasNext()) {
-      objectProvider = it.next();
+    for (HazelcastObjectProvider hazelcastObjectProvider : loader) {
+      objectProvider = hazelcastObjectProvider;
     }
     if (objectProvider == null) {
       objectProvider = new HazelcastObjectProviderImpl();
@@ -109,11 +126,38 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
    * @param conf Hazelcast config, not null
    */
   public HazelcastClusterManager(Config conf) {
-    this(null, Objects.requireNonNull(conf, "The Hazelcast config cannot be null."));
+    this();
+    Objects.requireNonNull(conf, "The Hazelcast config cannot be null.");
+    this.mode = new MemberMode(conf);
+    explicitMode = true;
   }
 
+  /**
+   * Create a manager using a caller-owned Hazelcast member.
+   *
+   * @param instance the existing member, not null
+   * @throws IllegalArgumentException if the supplied instance is a Hazelcast client
+   */
   public HazelcastClusterManager(HazelcastInstance instance) {
-    this(Objects.requireNonNull(instance, "The Hazelcast instance cannot be null."), null);
+    this(new MemberMode(Objects.requireNonNull(instance, "The Hazelcast instance cannot be null.")));
+    hazelcast = instance;
+  }
+
+  /**
+   * Constructor - connects to an existing Hazelcast cluster as a client instead of starting an embedded member.
+   * The manager creates and owns the client. The members must have this library on their classpath.
+   *
+   * @param clientConfig the Hazelcast client configuration
+   */
+  public HazelcastClusterManager(ClientConfig clientConfig) {
+    this(new ClientMode(Objects.requireNonNull(clientConfig, "The Hazelcast client config cannot be null.")));
+  }
+
+  /** Create a manager with an explicitly selected Hazelcast lifecycle mode. */
+  HazelcastClusterManager(HazelcastMode mode) {
+    this();
+    this.mode = Objects.requireNonNull(mode, "The Hazelcast mode cannot be null.");
+    explicitMode = true;
   }
 
   @Override
@@ -124,82 +168,80 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
   @Override
   public void join(Completable<Void> promise) {
     vertx.<Void>executeBlocking(() -> {
-      if (!active) {
+      synchronized (lifecycleLock) {
+        if (active) return null;
+        clearJoinState();
+        mode().validateConfiguration();
+        boolean listenersAttempted = false;
         try {
           active = true;
-
-          lockReleaseExec = Executors.newCachedThreadPool(r -> new Thread(r, "vertx-hazelcast-service-release-lock-thread"));
-
+          lockReleaseExec = Executors.newCachedThreadPool(r -> new Thread(r,
+              "vertx-hazelcast-service-release-lock-thread"));
           eventExecutor = Executors.newSingleThreadExecutor(r -> {
             Thread thread = new Thread(r, "vertx-hazelcast-service-event-thread");
             thread.setDaemon(true);
             return thread;
           });
-
-          hazelcast = mode.start(this);
+          hazelcast = mode.startValidated(this);
           nodeId = mode.nodeId();
-
-          Module hzMod = NetworkConfig.class.getModule();
-          if (PlatformDependent.isOsx() && hzMod.isNamed()) {
-            NetworkConfig cfg = hazelcast.getConfig().getNetworkConfig();
-            if (cfg.getJoin().getMulticastConfig().isEnabled()) {
-              throw new VertxException("Hazelcast detected on module path multicast join not supported on Mac");
-            }
-          }
-
           subsMapHelper = new SubsMapHelper(hazelcast, registrationListener);
-
-          lifecycleListenerId = hazelcast.getLifecycleService().addLifecycleListener(this);
-
           nodeInfoMap = hazelcast.getMap("__vertx.nodeInfo");
-          registry.joined(this);
-          membershipListenerId = hazelcast.getCluster().addMembershipListener(this);
-          if (suppliedMember != null) registry.memberRejoining(this);
-          runClusterEvent(() -> registry.refreshNodes(this));
-
+          listenersAttempted = true;
+          mode.joined(this);
           objectProvider.onJoin(vertx, new ConversionUtils(), hazelcast, lockReleaseExec);
         } catch (Throwable failure) {
-          rollbackJoin(failure);
+          rollbackJoin(failure, listenersAttempted);
           throw failure;
         }
-
       }
       return null;
     }).onComplete(promise);
   }
 
-  private void rollbackJoin(Throwable failure) {
+  private void rollbackJoin(Throwable failure, boolean listenersAttempted) {
     synchronized (registrationLock) {
-      active = false;
+      synchronized (this) {
+        active = false;
+      }
     }
-    cleanupFailedJoin(failure, () -> registry.leaving(this));
-    if (membershipListenerId != null) {
-      cleanupFailedJoin(failure, () -> hazelcast.getCluster().removeMembershipListener(membershipListenerId));
+    boolean interrupted = false;
+    try {
+      if (listenersAttempted) cleanupAfterFailedJoin(failure, () -> mode.leaving(this));
+      if (lockReleaseExec != null) cleanupAfterFailedJoin(failure, () -> lockReleaseExec.shutdownNow());
+      try {
+        interrupted = shutdownEventExecutor();
+      } catch (Throwable cleanupFailure) {
+        if (failure != cleanupFailure) failure.addSuppressed(cleanupFailure);
+      }
+      if (subsMapHelper != null) cleanupAfterFailedJoin(failure, subsMapHelper::close);
+      if (nodeInfoMap != null && nodeId != null && subsMapHelper != null) {
+        cleanupAfterFailedJoin(failure, () -> mode.cleanup(this));
+      }
+    } finally {
+      // start() may have allocated an instance before throwing, without returning it to this manager.
+      cleanupAfterFailedJoin(failure, mode::stop);
+      clearJoinState();
+      if (interrupted) Thread.currentThread().interrupt();
     }
-    if (lifecycleListenerId != null) {
-      cleanupFailedJoin(failure, () -> hazelcast.getLifecycleService().removeLifecycleListener(lifecycleListenerId));
-    }
-    boolean interrupted = shutdownEventExecutor();
-    if (lockReleaseExec != null) cleanupFailedJoin(failure, lockReleaseExec::shutdownNow);
-    if (subsMapHelper != null) cleanupFailedJoin(failure, subsMapHelper::close);
-    cleanupFailedJoin(failure, mode::stop);
-    hazelcast = suppliedMember;
-    membershipListenerId = null;
-    lifecycleListenerId = null;
-    eventExecutor = null;
-    lockReleaseExec = null;
-    subsMapHelper = null;
-    nodeInfoMap = null;
-    nodeId = null;
-    if (interrupted) Thread.currentThread().interrupt();
   }
 
-  private static void cleanupFailedJoin(Throwable failure, Runnable cleanup) {
+  private static void cleanupAfterFailedJoin(Throwable failure, Runnable cleanup) {
     try {
       cleanup.run();
     } catch (Throwable cleanupFailure) {
-      if (cleanupFailure != failure) failure.addSuppressed(cleanupFailure);
+      if (failure != cleanupFailure) failure.addSuppressed(cleanupFailure);
     }
+  }
+
+  private synchronized void clearJoinState() {
+    hazelcast = null;
+    nodeId = null;
+    nodeInfo = null;
+    subsMapHelper = null;
+    nodeInfoMap = null;
+    eventExecutor = null;
+    lockReleaseExec = null;
+    nodeIds.clear();
   }
 
   @Override
@@ -209,7 +251,8 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
 
   @Override
   public List<String> getNodes() {
-    return registry.getNodes(this);
+    if (!active) return new ArrayList<>();
+    return mode.getNodes(this);
   }
 
   @Override
@@ -227,18 +270,41 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
     synchronized (this) {
       this.nodeInfo = nodeInfo;
     }
-    HazelcastNodeInfo value = wrapNodeInfo(nodeInfo);
     vertx.<Void>executeBlocking(() -> {
       synchronized (registrationLock) {
         if (!active) throw new VertxException("Cluster manager is no longer active");
-        nodeInfoMap.put(nodeId, value);
+        mode.publishNodeInfo(this, nodeInfo);
       }
       return null;
     }, false).onComplete(promise);
   }
 
-  private HazelcastNodeInfo wrapNodeInfo(NodeInfo nodeInfo) {
-    return new HazelcastNodeInfo(nodeInfo);
+  /**
+   * Replace the default action of closing Vert.x when a client lease is lost.
+   * The handler is invoked once per lost lease, after renewal and recovery have been fenced.
+   * It runs on the detecting thread, which can be the watchdog thread, and must not block.
+   * The application is responsible for stopping its clustered workload, for example by closing
+   * Vert.x and then exiting the process. This handler does not extend the lease or enable recovery
+   * after fencing. If it throws, the manager falls back to closing Vert.x.
+   *
+   * @param handler the action receiving this manager's Vert.x instance, must not be {@code null}
+   */
+  public void setClientLeaseLossHandler(Handler<Vertx> handler) {
+    clientLeaseLossHandler = Objects.requireNonNull(handler, "The client lease-loss handler cannot be null");
+  }
+
+  void clientLeaseLost() {
+    log.error("Hazelcast client node lease was lost; renewal and recovery are fenced");
+    Handler<Vertx> handler = clientLeaseLossHandler;
+    if (handler != null) {
+      try {
+        handler.handle(vertx);
+        return;
+      } catch (Throwable failure) {
+        log.error("Client lease-loss handler failed; closing Vert.x", failure);
+      }
+    }
+    vertx.close().onFailure(failure -> log.error("Failed to close Vert.x after losing its client lease", failure));
   }
 
   @Override
@@ -282,25 +348,26 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
   @Override
   public void leave(Completable<Void> promise) {
     vertx.<Void>executeBlocking(() -> {
-      synchronized (registrationLock) {
-        if (!active) return null;
-        active = false;
-      }
-      boolean interrupted = false;
-      try {
-        hazelcast.getCluster().removeMembershipListener(membershipListenerId);
-        hazelcast.getLifecycleService().removeLifecycleListener(lifecycleListenerId);
-        registry.leaving(this);
-        interrupted = shutdownEventExecutor();
-        lockReleaseExec.shutdown();
-        subsMapHelper.close();
-        if (suppliedMember != null) registry.memberLeaving(this);
-        registry.cleanup(this);
-      } finally {
+      synchronized (lifecycleLock) {
+        synchronized (registrationLock) {
+          synchronized (this) {
+            if (!active) return null;
+            active = false;
+          }
+        }
+        boolean interrupted = false;
         try {
-          mode.stop();
+          mode.leaving(this);
+          interrupted = shutdownEventExecutor();
+          lockReleaseExec.shutdown();
+          subsMapHelper.close();
+          mode.cleanup(this);
         } finally {
-          if (interrupted) Thread.currentThread().interrupt();
+          try {
+            mode.stop();
+          } finally {
+            if (interrupted) Thread.currentThread().interrupt();
+          }
         }
       }
       return null;
@@ -322,16 +389,6 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
       }
     }
     return interrupted;
-  }
-
-  @Override
-  public void memberAdded(MembershipEvent event) {
-    registry.memberAdded(this, event.getMember());
-  }
-
-  @Override
-  public void memberRemoved(MembershipEvent event) {
-    registry.memberRemoved(this, event.getMember());
   }
 
   void handleMemberAdded(String nid) {
@@ -397,7 +454,7 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
   void handleMembersRemoved(Set<String> ids) {
     try {
       synchronized (this) {
-        if (!active) {
+        if (!active || mode.isRecovering()) {
           return;
         }
       }
@@ -410,7 +467,7 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
           currentNodeInfo = this.nodeInfo;
         }
         if (active && currentNodeInfo != null) {
-          nodeInfoMap.put(nodeId, wrapNodeInfo(currentNodeInfo));
+          mode.publishNodeInfo(this, currentNodeInfo);
         }
       }
 
@@ -453,7 +510,18 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
   }
 
   @Override
+  public void memberAdded(MembershipEvent event) {
+    if (active && mode instanceof MemberMode) ((MemberMode) mode).memberAdded(event);
+  }
+
+  @Override
+  public void memberRemoved(MembershipEvent event) {
+    if (active && mode instanceof MemberMode) ((MemberMode) mode).memberRemoved(event);
+  }
+
+  @Override
   public void stateChanged(LifecycleEvent lifecycleEvent) {
+    mode.stateChanged(this, lifecycleEvent);
     if (lifecycleEvent.getState() == LifecycleEvent.LifecycleState.MERGED) {
       executeClusterEvent(this::handleMerged);
     }
@@ -461,7 +529,7 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
 
   private void handleMerged() {
     try {
-      registry.refreshNodes(this);
+      mode.refreshNodes(this);
       Set<String> nodeIdsCopy;
       synchronized (this) {
         if (!active) {
@@ -531,12 +599,22 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
   }
 
   /**
-   * Get the Hazelcast config.
+   * Get member configuration without selecting or validating a mode. XML is loaded lazily.
    *
-   * @return a config object
+   * @return the member config, or {@code null} when client mode is selected
    */
   public Config getConfig() {
-    return mode.config();
+    if (mode != null) {
+      Config config = mode.memberConfig();
+      if (config == null && mode instanceof MemberMode) {
+        config = loadConfig();
+        mode.configureMember(config);
+      }
+      return config;
+    }
+    if ("client".equals(System.getProperty("vertx.hazelcast.mode"))) return null;
+    if (pendingMemberConfig == null) pendingMemberConfig = loadConfig();
+    return pendingMemberConfig;
   }
 
   /**
@@ -545,7 +623,45 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
    * @param config a config object
    */
   public void setConfig(Config config) {
-    mode.configure(config);
+    if (active) throw new IllegalStateException("The Hazelcast mode cannot be changed after joining");
+    synchronized (lifecycleLock) {
+      if (active) throw new IllegalStateException("The Hazelcast mode cannot be changed after joining");
+      Objects.requireNonNull(config, "The Hazelcast member config cannot be null.");
+      if (!explicitMode) mode = new MemberMode(config);
+      else mode.configureMember(config);
+      explicitMode = true;
+    }
+  }
+
+  /** Configure this manager to connect as a Hazelcast client. */
+  public void setClientConfig(ClientConfig config) {
+    if (active) throw new IllegalStateException("The Hazelcast mode cannot be changed after joining");
+    synchronized (lifecycleLock) {
+      if (active) throw new IllegalStateException("The Hazelcast mode cannot be changed after joining");
+      Objects.requireNonNull(config, "The Hazelcast client config cannot be null.");
+      if (!explicitMode) mode = new ClientMode(config);
+      else mode.configureClient(config);
+      explicitMode = true;
+    }
+  }
+
+  /**
+   * Get client configuration without selecting or validating a mode. XML is loaded lazily, including before join.
+   * @return the client config, or {@code null} when member mode is selected
+   */
+  public ClientConfig getClientConfig() {
+    if (mode != null) return mode.clientConfig();
+    if (!"client".equals(System.getProperty("vertx.hazelcast.mode"))) return null;
+    if (pendingClientConfig == null) pendingClientConfig = loadClientConfig();
+    return pendingClientConfig;
+  }
+
+  String nodeIdValue() { return nodeId; }
+  IMap<String, HazelcastNodeInfo> nodeInfoMap() { return nodeInfoMap; }
+
+  /** Load client XML for customization before injecting a {@link ClientMode}. */
+  public ClientConfig loadClientConfig() {
+    return ConfigUtil.loadClientConfig();
   }
 
   /**
@@ -557,7 +673,8 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
    * <li>the default config file</li>
    * </ol>
    * <p>
-   * The cluster manager uses this method to load the config when the node joins the cluster, if no config was provided upon creation.
+   * The cluster manager uses this method to load the config when the node joins the cluster, if no config was provided
+   * upon creation.
    * </p>
    * <p>
    * You may use this method to get a base config and customize it before the node joins the cluster.
@@ -570,9 +687,15 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
     return ConfigUtil.loadConfig();
   }
 
-  String nodeIdValue() { return nodeId; }
-
-  IMap<String, HazelcastNodeInfo> nodeInfoMap() { return nodeInfoMap; }
+  /**
+   * Check this node's readiness using its Hazelcast mode.
+   * This method may block and should be called on a worker thread.
+   *
+   * @return whether the node is active and the mode is healthy
+   */
+  public boolean isHealthy() {
+    return active && mode.isHealthy();
+  }
 
   public HazelcastInstance getHazelcastInstance() {
     return hazelcast;
