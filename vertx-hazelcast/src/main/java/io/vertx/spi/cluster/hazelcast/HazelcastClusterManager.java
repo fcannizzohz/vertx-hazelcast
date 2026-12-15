@@ -21,7 +21,6 @@ import com.hazelcast.cluster.MembershipEvent;
 import com.hazelcast.cluster.MembershipListener;
 import com.hazelcast.config.Config;
 import com.hazelcast.config.NetworkConfig;
-import com.hazelcast.core.Hazelcast;
 import com.hazelcast.core.HazelcastInstance;
 import com.hazelcast.core.LifecycleEvent;
 import com.hazelcast.core.LifecycleListener;
@@ -55,7 +54,7 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
 
   private static final Logger log = LoggerFactory.getLogger(HazelcastClusterManager.class);
 
-  private static final String NODE_ID_ATTRIBUTE = "__vertx.nodeId";
+  static final String NODE_ID_ATTRIBUTE = "__vertx.nodeId";
 
   private VertxInternal vertx;
 
@@ -67,14 +66,14 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
   private IMap<String, HazelcastNodeInfo> nodeInfoMap;
   private UUID membershipListenerId;
   private UUID lifecycleListenerId;
-  private boolean customHazelcastCluster;
   private Set<String> nodeIds = new HashSet<>();
 
   private NodeListener nodeListener;
   private RegistrationListener registrationListener;
   private volatile boolean active;
 
-  private Config conf;
+  private final MemberMode mode;
+  private final HazelcastInstance suppliedMember;
 
   private ExecutorService lockReleaseExec;
   private ExecutorService eventExecutor;
@@ -83,6 +82,14 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
    * Constructor - gets config from classpath
    */
   public HazelcastClusterManager() {
+    this((HazelcastInstance) null, null);
+  }
+
+  private HazelcastClusterManager(HazelcastInstance instance, Config config) {
+    this.suppliedMember = instance;
+    this.hazelcast = instance;
+    this.mode = new MemberMode(instance);
+    mode.configure(config);
     ServiceLoader<HazelcastObjectProvider> loader = ServiceLoader.load(HazelcastObjectProvider.class);
     Iterator<HazelcastObjectProvider> it = loader.iterator();
     while (it.hasNext()) {
@@ -99,16 +106,11 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
    * @param conf Hazelcast config, not null
    */
   public HazelcastClusterManager(Config conf) {
-    this();
-    Objects.requireNonNull(conf, "The Hazelcast config cannot be null.");
-    this.conf = conf;
+    this(null, Objects.requireNonNull(conf, "The Hazelcast config cannot be null."));
   }
 
   public HazelcastClusterManager(HazelcastInstance instance) {
-    this();
-    Objects.requireNonNull(instance, "The Hazelcast instance cannot be null.");
-    hazelcast = instance;
-    customHazelcastCluster = true;
+    this(Objects.requireNonNull(instance, "The Hazelcast instance cannot be null."), null);
   }
 
   @Override
@@ -131,31 +133,8 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
             return thread;
           });
 
-          // The hazelcast instance has not been passed using the constructor.
-          if (!customHazelcastCluster) {
-            if (conf == null) {
-              conf = loadConfig();
-              if (conf == null) {
-                log.warn("Cannot find cluster configuration on 'vertx.hazelcast.config' system property, on the classpath, " +
-                  "or specified programmatically. Using default hazelcast configuration");
-                conf = new Config();
-              }
-            }
-
-            // We have our own shutdown hook and need to ensure ours runs before Hazelcast is shutdown
-            conf.setProperty("hazelcast.shutdownhook.enabled", "false");
-
-            nodeId = UUID.randomUUID().toString();
-            conf.getMemberAttributeConfig().setAttribute(NODE_ID_ATTRIBUTE, nodeId);
-
-            hazelcast = Hazelcast.newHazelcastInstance(conf);
-          } else {
-            nodeId = hazelcast.getCluster().getLocalMember().getAttribute(NODE_ID_ATTRIBUTE);
-            if (nodeId == null) {
-              throw new VertxException("Vert.x node id not defined in Hazelcast member attributes", true);
-            }
-          }
-
+          hazelcast = mode.start(this);
+          nodeId = mode.nodeId();
 
           Module hzMod = NetworkConfig.class.getModule();
           if (PlatformDependent.isOsx() && hzMod.isNamed()) {
@@ -194,10 +173,8 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
     if (eventExecutor != null) cleanupFailedJoin(failure, eventExecutor::shutdownNow);
     if (lockReleaseExec != null) cleanupFailedJoin(failure, lockReleaseExec::shutdownNow);
     if (subsMapHelper != null) cleanupFailedJoin(failure, subsMapHelper::close);
-    if (!customHazelcastCluster && hazelcast != null) {
-      cleanupFailedJoin(failure, hazelcast::shutdown);
-      hazelcast = null;
-    }
+    cleanupFailedJoin(failure, mode::stop);
+    hazelcast = suppliedMember;
     membershipListenerId = null;
     lifecycleListenerId = null;
     eventExecutor = null;
@@ -324,18 +301,7 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
       lockReleaseExec.shutdown();
       subsMapHelper.close();
 
-      while (!customHazelcastCluster && hazelcast.getLifecycleService().isRunning()) {
-        try {
-          hazelcast.getLifecycleService().shutdown();
-        } catch (RejectedExecutionException ignore) {
-          log.debug("Rejected execution of the shutdown operation, retrying");
-        }
-        try {
-          Thread.sleep(1);
-        } catch (InterruptedException t) {
-          Thread.currentThread().interrupt();
-        }
-      }
+      mode.stop();
       return null;
     }).onComplete(promise);
   }
@@ -493,26 +459,12 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
 
   @Override
   public String clusterHost() {
-    String host;
-    if (!customHazelcastCluster && (host = System.getProperty("hazelcast.local.localAddress")) != null) {
-      return host;
-    }
-    if (!customHazelcastCluster && conf.getNetworkConfig().getPublicAddress() == null) {
-      return hazelcast.getCluster().getLocalMember().getAddress().getHost();
-    }
-    return null;
+    return mode.clusterHost();
   }
 
   @Override
   public String clusterPublicHost() {
-    String host;
-    if (!customHazelcastCluster && (host = System.getProperty("hazelcast.local.publicAddress")) != null) {
-      return host;
-    }
-    if (!customHazelcastCluster && (host = conf.getNetworkConfig().getPublicAddress()) != null) {
-      return host;
-    }
-    return null;
+    return mode.clusterPublicHost();
   }
 
   /**
@@ -521,7 +473,7 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
    * @return a config object
    */
   public Config getConfig() {
-    return conf;
+    return mode.config();
   }
 
   /**
@@ -530,7 +482,7 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
    * @param config a config object
    */
   public void setConfig(Config config) {
-    this.conf = config;
+    mode.configure(config);
   }
 
   /**
