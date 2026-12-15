@@ -13,6 +13,7 @@ package io.vertx.spi.cluster.hazelcast;
 
 import com.hazelcast.client.config.ClientConfig;
 import com.hazelcast.config.Config;
+import com.hazelcast.config.InvalidConfigurationException;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
@@ -236,9 +237,11 @@ public class ConfigUtilTest {
             : ConfigUtil.loadConfig().getClusterName());
         System.clearProperty(property);
         Files.writeString(override, "<broken");
-        assertThrows(IllegalArgumentException.class, () -> {
-          if (client) ConfigUtil.loadClientConfig(); else ConfigUtil.loadConfig();
-        });
+        if (client) {
+          assertThrows(IllegalArgumentException.class, ConfigUtil::loadClientConfig);
+        } else {
+          assertThrows(InvalidConfigurationException.class, ConfigUtil::loadConfig);
+        }
         Files.delete(override);
       }
     } finally {
@@ -267,7 +270,7 @@ public class ConfigUtilTest {
     System.clearProperty(properties[2]);
     System.setProperty(properties[1], file.toString());
     Files.writeString(file, xml(true, "client"));
-    assertThrows(IllegalArgumentException.class, ConfigUtil::loadConfig);
+    assertThrows(InvalidConfigurationException.class, ConfigUtil::loadConfig);
   }
 
   @Test

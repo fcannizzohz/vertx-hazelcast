@@ -1,0 +1,116 @@
+/*
+ * Copyright (c) 2026 Contributors to the Eclipse Foundation
+ *
+ * This program and the accompanying materials are made available under the
+ * terms of the Eclipse Public License 2.0 which is available at
+ * http://www.eclipse.org/legal/epl-2.0, or the Apache License, Version 2.0
+ * which is available at https://www.apache.org/licenses/LICENSE-2.0.
+ *
+ * SPDX-License-Identifier: EPL-2.0 OR Apache-2.0
+ */
+
+package io.vertx.spi.cluster.hazelcast;
+
+import com.hazelcast.client.config.ClientConfig;
+import com.hazelcast.config.Config;
+import com.hazelcast.core.Hazelcast;
+import com.hazelcast.core.HazelcastInstance;
+import io.vertx.core.Future;
+import io.vertx.core.Vertx;
+import io.vertx.core.spi.cluster.NodeListener;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+/**
+ * A subscription cleanup failure must not suppress departure notification.
+ *
+ * @author <a href="https://smartrics.it">Fabrizio Cannizzo</a>
+ */
+@Timeout(90)
+public class SubscriptionCleanupFailureIT {
+  private HazelcastInstance member;
+
+  @BeforeEach
+  public void startMember() {
+    Config config = new Config().setClusterName("cleanup-failure-" + UUID.randomUUID());
+    config.setProperty("hazelcast.shutdownhook.enabled", "false");
+    config.setProperty("hazelcast.phone.home.enabled", "false");
+    config.getNetworkConfig().getJoin().getAutoDetectionConfig().setEnabled(false);
+    config.getNetworkConfig().getJoin().getMulticastConfig().setEnabled(false);
+    config.getNetworkConfig().getInterfaces().setEnabled(true).addInterface("127.0.0.1");
+    member = Hazelcast.newHazelcastInstance(config);
+  }
+
+  @AfterEach
+  public void stopMember() {
+    member.getLifecycleService().terminate();
+  }
+
+  @Test
+  public void cleanupFailureStillReportsNodeLeft() throws Exception {
+    TrackingManager observer = new TrackingManager(clientConfig());
+    Vertx survivor = await(Vertx.builder().withClusterManager(observer).buildClustered());
+    try {
+      HazelcastClusterManager leaver = new HazelcastClusterManager(clientConfig());
+      Vertx departing = await(Vertx.builder().withClusterManager(leaver).buildClustered());
+      String leaverId = leaver.getNodeId();
+      await(departing.close());
+      assertEquals(leaverId, observer.left.poll(30, TimeUnit.SECONDS), "Peer departure was never reported");
+    } finally {
+      await(survivor.close());
+    }
+  }
+
+  private ClientConfig clientConfig() {
+    var address = member.getCluster().getLocalMember().getAddress();
+    ClientConfig config = new ClientConfig().setClusterName(member.getConfig().getClusterName());
+    config.getNetworkConfig().addAddress(address.getHost() + ":" + address.getPort());
+    return config;
+  }
+
+  private static <T> T await(Future<T> future) throws Exception {
+    return future.toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);
+  }
+
+  private static final class TrackingManager extends HazelcastClusterManager {
+    final BlockingQueue<String> left = new LinkedBlockingQueue<>();
+
+    TrackingManager(ClientConfig config) {
+      super(new ClientMode(config));
+      // Without HA, Vert.x installs no node listener; install one so departures are observable.
+      nodeListener(new NodeListener() {
+        @Override public void nodeAdded(String nodeID) { }
+        @Override public void nodeLeft(String nodeID) { }
+      });
+    }
+
+    @Override
+    void cleanSubs(Set<String> ids) {
+      if (isActive()) {
+        throw new IllegalStateException("Simulated subscription cleanup failure");
+      }
+      super.cleanSubs(ids);
+    }
+
+    @Override
+    public void nodeListener(NodeListener listener) {
+      super.nodeListener(new NodeListener() {
+        @Override public void nodeAdded(String nodeID) { listener.nodeAdded(nodeID); }
+        @Override public void nodeLeft(String nodeID) {
+          left.add(nodeID);
+          listener.nodeLeft(nodeID);
+        }
+      });
+    }
+  }
+}
