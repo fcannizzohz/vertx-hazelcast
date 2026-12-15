@@ -114,6 +114,43 @@ public class ProgrammaticHazelcastClusterManagerIT extends AsyncTestBase {
     }
   }
 
+  @Test
+  public void testSuppliedMemberDepartureAndRejoin() throws Exception {
+    HazelcastInstance supplied = Hazelcast.newHazelcastInstance(TestClusterManager.getConf(createConfig()));
+    HazelcastClusterManager observer = new HazelcastClusterManager(TestClusterManager.getConf(createConfig()));
+    HazelcastClusterManager member = new HazelcastClusterManager(supplied);
+    Vertx local = Vertx.vertx();
+    observer.init(local);
+    member.init(local);
+    observer.registrationListener(new io.vertx.core.spi.cluster.RegistrationListener() {});
+    member.registrationListener(new io.vertx.core.spi.cluster.RegistrationListener() {});
+    String nodeId = supplied.getCluster().getLocalMember().getAttribute("__vertx.nodeId");
+    try {
+      awaitClusterAction(observer::join);
+      awaitClusterAction(member::join);
+      assertWaitUntil(() -> observer.getNodes().contains(nodeId));
+
+      awaitClusterAction(member::leave);
+      assertWaitUntil(() -> !observer.getNodes().contains(nodeId));
+      assertTrue(supplied.getLifecycleService().isRunning());
+
+      awaitClusterAction(member::join);
+      assertWaitUntil(() -> observer.getNodes().contains(nodeId));
+    } finally {
+      awaitClusterAction(member::leave);
+      awaitClusterAction(observer::leave);
+      local.close().toCompletionStage().toCompletableFuture().get(15, java.util.concurrent.TimeUnit.SECONDS);
+      supplied.shutdown();
+    }
+  }
+
+  private static void awaitClusterAction(java.util.function.Consumer<io.vertx.core.Completable<Void>> action)
+      throws Exception {
+    io.vertx.core.Promise<Void> promise = io.vertx.core.Promise.promise();
+    action.accept(promise);
+    promise.future().toCompletionStage().toCompletableFuture().get(15, java.util.concurrent.TimeUnit.SECONDS);
+  }
+
   private Config createConfig() {
     Config config = new Config()
       .setProperty("hazelcast.wait.seconds.before.join", "0")

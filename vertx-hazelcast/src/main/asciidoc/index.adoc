@@ -490,3 +490,11 @@ You can also do it programmatically:
 ----
 {@link examples.Examples#liteMemberConfig()}
 ----
+
+
+=== Leaving a caller-owned Hazelcast member
+
+Closing Vert.x announces the node's departure while leaving the supplied Hazelcast
+member running. Other cluster managers must also support departure markers to
+observe this change. During a rolling upgrade, older managers can continue to
+list the node until the underlying Hazelcast member leaves.

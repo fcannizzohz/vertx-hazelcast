@@ -16,7 +16,6 @@
 
 package io.vertx.spi.cluster.hazelcast;
 
-import com.hazelcast.cluster.Member;
 import com.hazelcast.cluster.MembershipEvent;
 import com.hazelcast.cluster.MembershipListener;
 import com.hazelcast.config.Config;
@@ -40,6 +39,8 @@ import io.vertx.spi.cluster.hazelcast.impl.*;
 import io.vertx.spi.cluster.hazelcast.spi.HazelcastObjectProvider;
 
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -73,6 +74,8 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
   private volatile boolean active;
 
   private final MemberMode mode;
+  private final NodeRegistry registry = new NodeRegistry();
+  private final Object registrationLock = new Object();
   private final HazelcastInstance suppliedMember;
 
   private ExecutorService lockReleaseExec;
@@ -146,10 +149,13 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
 
           subsMapHelper = new SubsMapHelper(hazelcast, registrationListener);
 
-          membershipListenerId = hazelcast.getCluster().addMembershipListener(this);
           lifecycleListenerId = hazelcast.getLifecycleService().addLifecycleListener(this);
 
           nodeInfoMap = hazelcast.getMap("__vertx.nodeInfo");
+          registry.joined(this);
+          membershipListenerId = hazelcast.getCluster().addMembershipListener(this);
+          if (suppliedMember != null) registry.memberRejoining(this);
+          runClusterEvent(() -> registry.refreshNodes(this));
 
           objectProvider.onJoin(vertx, new ConversionUtils(), hazelcast, lockReleaseExec);
         } catch (Throwable failure) {
@@ -163,14 +169,17 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
   }
 
   private void rollbackJoin(Throwable failure) {
-    active = false;
+    synchronized (registrationLock) {
+      active = false;
+    }
+    cleanupFailedJoin(failure, () -> registry.leaving(this));
     if (membershipListenerId != null) {
       cleanupFailedJoin(failure, () -> hazelcast.getCluster().removeMembershipListener(membershipListenerId));
     }
     if (lifecycleListenerId != null) {
       cleanupFailedJoin(failure, () -> hazelcast.getLifecycleService().removeLifecycleListener(lifecycleListenerId));
     }
-    if (eventExecutor != null) cleanupFailedJoin(failure, eventExecutor::shutdownNow);
+    boolean interrupted = shutdownEventExecutor();
     if (lockReleaseExec != null) cleanupFailedJoin(failure, lockReleaseExec::shutdownNow);
     if (subsMapHelper != null) cleanupFailedJoin(failure, subsMapHelper::close);
     cleanupFailedJoin(failure, mode::stop);
@@ -182,6 +191,7 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
     subsMapHelper = null;
     nodeInfoMap = null;
     nodeId = null;
+    if (interrupted) Thread.currentThread().interrupt();
   }
 
   private static void cleanupFailedJoin(Throwable failure, Runnable cleanup) {
@@ -199,14 +209,7 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
 
   @Override
   public List<String> getNodes() {
-    List<String> list = new ArrayList<>();
-    for (Member member : hazelcast.getCluster().getMembers()) {
-      String nodeId = member.getAttribute(NODE_ID_ATTRIBUTE);
-      if (nodeId != null) { // don't add data-only members
-        list.add(nodeId);
-      }
-    }
-    return list;
+    return registry.getNodes(this);
   }
 
   @Override
@@ -226,7 +229,10 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
     }
     HazelcastNodeInfo value = wrapNodeInfo(nodeInfo);
     vertx.<Void>executeBlocking(() -> {
-      nodeInfoMap.put(nodeId, value);
+      synchronized (registrationLock) {
+        if (!active) throw new VertxException("Cluster manager is no longer active");
+        nodeInfoMap.put(nodeId, value);
+      }
       return null;
     }, false).onComplete(promise);
   }
@@ -276,55 +282,65 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
   @Override
   public void leave(Completable<Void> promise) {
     vertx.<Void>executeBlocking(() -> {
-      synchronized (HazelcastClusterManager.this) {
-        if (!active) {
-          return null;
-        }
+      synchronized (registrationLock) {
+        if (!active) return null;
         active = false;
       }
-
-      boolean left = hazelcast.getCluster().removeMembershipListener(membershipListenerId);
-      if (!left) {
-        log.warn("No membership listener");
-      }
-      hazelcast.getLifecycleService().removeLifecycleListener(lifecycleListenerId);
-
-      eventExecutor.shutdownNow();
+      boolean interrupted = false;
       try {
-        if (!eventExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
-          log.warn("Event executor did not terminate within 10 seconds");
+        hazelcast.getCluster().removeMembershipListener(membershipListenerId);
+        hazelcast.getLifecycleService().removeLifecycleListener(lifecycleListenerId);
+        registry.leaving(this);
+        interrupted = shutdownEventExecutor();
+        lockReleaseExec.shutdown();
+        subsMapHelper.close();
+        if (suppliedMember != null) registry.memberLeaving(this);
+        registry.cleanup(this);
+      } finally {
+        try {
+          mode.stop();
+        } finally {
+          if (interrupted) Thread.currentThread().interrupt();
         }
-      } catch (InterruptedException e) {
-        Thread.currentThread().interrupt();
       }
-
-      lockReleaseExec.shutdown();
-      subsMapHelper.close();
-
-      mode.stop();
       return null;
     }).onComplete(promise);
   }
 
-  @Override
-  public void memberAdded(MembershipEvent membershipEvent) {
-    Member member = membershipEvent.getMember();
-    String nid = member.getAttribute(NODE_ID_ATTRIBUTE);
-    try {
-      eventExecutor.execute(() -> handleMemberAdded(nid));
-    } catch (RejectedExecutionException ignore) {
+  private boolean shutdownEventExecutor() {
+    if (eventExecutor == null) return false;
+    boolean interrupted = false;
+    eventExecutor.shutdown();
+    while (!eventExecutor.isTerminated()) {
+      try {
+        if (!eventExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
+          log.warn("Waiting for in-flight cluster events before removing this node's registration");
+        }
+      } catch (InterruptedException e) {
+        // Cleanup must not race an in-flight callback, including on an externally owned member.
+        interrupted = true;
+      }
     }
+    return interrupted;
   }
 
-  private void handleMemberAdded(String nid) {
+  @Override
+  public void memberAdded(MembershipEvent event) {
+    registry.memberAdded(this, event.getMember());
+  }
+
+  @Override
+  public void memberRemoved(MembershipEvent event) {
+    registry.memberRemoved(this, event.getMember());
+  }
+
+  void handleMemberAdded(String nid) {
     try {
       synchronized (this) {
         if (!active) {
           return;
         }
-        if (nodeListener != null) {
-          nodeIds.add(nid);
-        }
+        if (nodeListener != null && !nodeIds.add(nid)) return;
       }
       if (nodeListener != null) {
         nodeListener.nodeAdded(nid);
@@ -334,29 +350,69 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
     }
   }
 
-  @Override
-  public void memberRemoved(MembershipEvent membershipEvent) {
-    Member member = membershipEvent.getMember();
-    String nid = member.getAttribute(NODE_ID_ATTRIBUTE);
+  void executeClusterEvent(Runnable action) {
+    ExecutorService executor = eventExecutor;
+    if (!active || executor == null) return;
     try {
-      eventExecutor.execute(() -> handleMembersRemoved(Collections.singleton(nid)));
+      executor.execute(() -> {
+        if (active) action.run();
+      });
     } catch (RejectedExecutionException ignore) {
     }
   }
 
-  private void handleMembersRemoved(Set<String> ids) {
+  /**
+   * Run an action on the cluster event thread and wait for it. Unlike {@link #executeClusterEvent(Runnable)}, an action
+   * that will not run (inactive manager, executor shut down) fails the call instead of being dropped silently.
+   */
+  void runClusterEvent(Runnable action) {
+    CompletableFuture<Void> done = new CompletableFuture<>();
+    ExecutorService executor = eventExecutor;
+    if (!active || executor == null) throw new VertxException("Cluster manager is not active", true);
     try {
-      NodeInfo currentNodeInfo;
+      executor.execute(() -> {
+        if (!active) {
+          done.completeExceptionally(new VertxException("Cluster manager is not active", true));
+          return;
+        }
+        try {
+          action.run();
+          done.complete(null);
+        } catch (Throwable failure) {
+          done.completeExceptionally(failure);
+        }
+      });
+    } catch (RejectedExecutionException failure) {
+      throw new VertxException("Cluster event executor is shut down", failure);
+    }
+    try {
+      done.join();
+    } catch (CompletionException failure) {
+      if (failure.getCause() instanceof RuntimeException) throw (RuntimeException) failure.getCause();
+      if (failure.getCause() instanceof Error) throw (Error) failure.getCause();
+      throw failure;
+    }
+  }
+
+  void handleMembersRemoved(Set<String> ids) {
+    try {
       synchronized (this) {
         if (!active) {
           return;
         }
-        currentNodeInfo = this.nodeInfo;
       }
 
-      cleanSubs(ids);
-      cleanNodeInfos(ids);
-      nodeInfoMap.put(nodeId, wrapNodeInfo(currentNodeInfo));
+      cleanSubsForDepartedNodes(ids);
+      // Removal/expiry already deleted the old entry. Removing it again could delete a replacement.
+      synchronized (registrationLock) {
+        NodeInfo currentNodeInfo;
+        synchronized (this) {
+          currentNodeInfo = this.nodeInfo;
+        }
+        if (active && currentNodeInfo != null) {
+          nodeInfoMap.put(nodeId, wrapNodeInfo(currentNodeInfo));
+        }
+      }
 
       registrationListener.registrationsLost();
       republishOwnSubs();
@@ -374,33 +430,38 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
     }
   }
 
-  private void cleanSubs(Set<String> ids) {
+  void cleanSubs(Set<String> ids) {
     subsMapHelper.removeAllForNodes(ids);
   }
 
-  private void cleanNodeInfos(Set<String> ids) {
-    ids.forEach(nodeInfoMap::remove);
+  /**
+   * Cleanup is idempotent and best effort: a failure must not prevent departure notification, otherwise HA failover
+   * and registration cache invalidation never happen for the departed nodes.
+   */
+  private void cleanSubsForDepartedNodes(Set<String> ids) {
+    try {
+      cleanSubs(ids);
+    } catch (RuntimeException failure) {
+      log.error("Failed to remove subscriptions of departed nodes " + ids
+          + "; continuing with departure notification", failure);
+    }
   }
 
   private void republishOwnSubs() {
-    vertx.executeBlocking(() -> {
-      subsMapHelper.republishOwnSubs();
-      return null;
-    }, false);
+    // Callers already run on the cluster event executor; do not let this work escape its shutdown barrier.
+    subsMapHelper.republishOwnSubs();
   }
 
   @Override
   public void stateChanged(LifecycleEvent lifecycleEvent) {
     if (lifecycleEvent.getState() == LifecycleEvent.LifecycleState.MERGED) {
-      try {
-        eventExecutor.execute(this::handleMerged);
-      } catch (RejectedExecutionException ignore) {
-      }
+      executeClusterEvent(this::handleMerged);
     }
   }
 
   private void handleMerged() {
     try {
+      registry.refreshNodes(this);
       Set<String> nodeIdsCopy;
       synchronized (this) {
         if (!active) {
@@ -409,7 +470,7 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
         nodeIdsCopy = new HashSet<>(nodeIds);
       }
 
-      final List<String> currentNodes = getNodes();
+      final Set<String> currentNodes = new HashSet<>(getNodes());
 
       Set<String> newNodes = new HashSet<>(currentNodes);
       newNodes.removeAll(nodeIdsCopy);
@@ -418,8 +479,10 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
       removedMembers.removeAll(currentNodes);
 
       if (nodeListener != null) {
+        // Self notification restores HA metadata without adding ourselves to the tracked peer set.
+        if (newNodes.remove(nodeId)) nodeListener.nodeAdded(nodeId);
         for (String nodeId : newNodes) {
-          nodeListener.nodeAdded(nodeId);
+          handleMemberAdded(nodeId);
         }
       }
 
@@ -506,6 +569,10 @@ public class HazelcastClusterManager implements ClusterManager, MembershipListen
   public Config loadConfig() {
     return ConfigUtil.loadConfig();
   }
+
+  String nodeIdValue() { return nodeId; }
+
+  IMap<String, HazelcastNodeInfo> nodeInfoMap() { return nodeInfoMap; }
 
   public HazelcastInstance getHazelcastInstance() {
     return hazelcast;
