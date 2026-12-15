@@ -207,17 +207,19 @@ public class ClientModeIT {
     config.getMemberAttributeConfig().setAttribute("__vertx.nodeId", UUID.randomUUID().toString());
     HazelcastInstance member = Hazelcast.newHazelcastInstance(config);
     TrackingManager serverManager = new TrackingManager(member);
+    VertxOptions options = new VertxOptions();
+    options.getEventBusOptions().setHost("127.0.0.1");
     Vertx server = null;
     Vertx client = null;
     try {
-      server = Vertx.builder().withClusterManager(serverManager).buildClustered()
+      server = Vertx.builder().with(options).withClusterManager(serverManager).buildClustered()
         .toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);
       var address = serverManager.getHazelcastInstance().getCluster().getLocalMember().getAddress();
       ClientConfig clientConfig = new ClientConfig().setClusterName(config.getClusterName());
       clientConfig.getNetworkConfig().addAddress(address.getHost() + ":" + address.getPort());
       TrackingManager clientManager = new TrackingManager();
       clientManager.setClientConfig(clientConfig);
-      client = Vertx.builder().withClusterManager(clientManager).buildClustered()
+      client = Vertx.builder().with(options).withClusterManager(clientManager).buildClustered()
         .toCompletionStage().toCompletableFuture().get(30, TimeUnit.SECONDS);
       var expected = java.util.Set.of(serverManager.getNodeId(), clientManager.getNodeId());
       awaitNodes(serverManager, 2);
