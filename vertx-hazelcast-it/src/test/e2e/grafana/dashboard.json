@@ -1,0 +1,67 @@
+{
+  "uid": "vertx-hazelcast-e2e",
+  "title": "Vert.x client mode • Hazelcast",
+  "schemaVersion": 39,
+  "refresh": "5s",
+  "time": { "from": "now-15m", "to": "now" },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Vert.x nodes seen by each client",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 0, "w": 12, "h": 8 },
+      "targets": [
+        { "refId": "A", "expr": "vertx_cluster_nodes", "legendFormat": "{{instance}}" }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Hazelcast members seen by each server",
+      "type": "timeseries",
+      "gridPos": { "x": 12, "y": 0, "w": 12, "h": 8 },
+      "targets": [
+        { "refId": "A", "expr": "hazelcast_members", "legendFormat": "{{instance}}" }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Verified reads per second by client",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 8, "w": 12, "h": 8 },
+      "targets": [
+        { "refId": "A", "expr": "rate(vertx_test_success_total[30s])", "legendFormat": "{{instance}}" }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Test map errors and failed checks per second",
+      "type": "timeseries",
+      "gridPos": { "x": 12, "y": 8, "w": 12, "h": 8 },
+      "targets": [
+        { "refId": "A", "expr": "rate(vertx_test_put_errors_total[30s])", "legendFormat": "PUT {{instance}}" },
+        { "refId": "B", "expr": "rate(vertx_test_get_errors_total[30s])", "legendFormat": "GET {{instance}}" },
+        { "refId": "C", "expr": "rate(vertx_test_failure_total[30s])", "legendFormat": "Failed checks {{instance}}" }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Test map operations per second",
+      "type": "timeseries",
+      "gridPos": { "x": 0, "y": 16, "w": 12, "h": 8 },
+      "targets": [
+        { "refId": "A", "expr": "rate(hazelcast_test_puts_total[30s])", "legendFormat": "PUT {{instance}}" },
+        { "refId": "B", "expr": "rate(hazelcast_test_gets_total[30s])", "legendFormat": "GET {{instance}}" }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Test map distribution",
+      "type": "timeseries",
+      "gridPos": { "x": 12, "y": 16, "w": 12, "h": 8 },
+      "targets": [
+        { "refId": "A", "expr": "hazelcast_test_owned_entries", "legendFormat": "Primary {{instance}}" },
+        { "refId": "B", "expr": "hazelcast_test_backup_entries", "legendFormat": "Backup {{instance}}" }
+      ]
+    }
+  ]
+}

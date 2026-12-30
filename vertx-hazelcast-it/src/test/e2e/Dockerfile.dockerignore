@@ -1,0 +1,6 @@
+**
+!pom.xml
+!vertx-hazelcast-it/pom.xml
+!vertx-hazelcast/pom.xml
+!vertx-hazelcast/src/main/**
+!vertx-hazelcast-it/src/test/e2e/src/**
